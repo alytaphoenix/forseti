@@ -1,0 +1,599 @@
+use std::sync::Arc;
+
+use forseti::{
+    broker::Broker,
+    dispatch::RunServices,
+    external::ExternalRuntime,
+    model::{
+        AgentDefinition, AgentMode, CommandTool, DefaultEffect, NodeKind, Point, PortId,
+        ReviewRequirements, RunId, Workflow, WorkflowPolicy, WorkflowToolDefinition,
+    },
+    run::Runner,
+    sdk::ForsetiClient,
+    store::{CallStatus, Store},
+};
+
+fn tool() -> CommandTool {
+    CommandTool {
+        name: "echo".into(),
+        description: "Echo JSON".into(),
+        parameters: serde_json::json!({
+            "type":"object",
+            "properties":{"value":{"type":"string"}},
+            "required":["value"],
+            "additionalProperties":false
+        }),
+        program: "/bin/cat".into(),
+        args: Vec::new(),
+        working_dir: None,
+        timeout_secs: 10,
+    }
+}
+
+fn external_workflow() -> Workflow {
+    let mut workflow = Workflow::default();
+    workflow.policy = WorkflowPolicy {
+        default_effect: DefaultEffect::Allow,
+        ..WorkflowPolicy::default()
+    };
+    let chat = workflow.add_node(
+        NodeKind::Chat {
+            text: "hello".into(),
+        },
+        Point::default(),
+        None,
+    );
+    let tool_node = workflow.add_node(NodeKind::Tool(tool()), Point { x: 0.0, y: 100.0 }, None);
+    let agent = workflow.add_node(
+        NodeKind::Agent(AgentDefinition {
+            agent_id: "researcher".into(),
+            mode: AgentMode::External,
+            system_prompt: "work".into(),
+            reviews: ReviewRequirements::default(),
+            ..AgentDefinition::default()
+        }),
+        Point { x: 200.0, y: 0.0 },
+        None,
+    );
+    let output = workflow.add_node(NodeKind::TextOutput, Point { x: 400.0, y: 0.0 }, None);
+    workflow
+        .connect(chat, PortId::Out, agent, PortId::In)
+        .unwrap();
+    workflow
+        .connect(tool_node, PortId::Tools, agent, PortId::Tools)
+        .unwrap();
+    workflow
+        .connect(agent, PortId::Out, output, PortId::In)
+        .unwrap();
+    workflow
+}
+
+async fn start_runtime(
+    workflow: Workflow,
+    dir: &std::path::Path,
+) -> (Arc<Store>, RunId, ExternalRuntime) {
+    let store = Store::open(dir.join("runtime.redb")).unwrap();
+    let runner = Runner::new(workflow.clone(), dir.to_path_buf()).unwrap();
+    let record = store
+        .create_run(None, dir.to_path_buf(), workflow, Some(runner))
+        .unwrap();
+    let broker = Arc::new(Broker::new(store.clone()));
+    let runtime = ExternalRuntime::new(
+        store.clone(),
+        RunServices {
+            run_id: record.id,
+            dispatcher: broker,
+        },
+    );
+    let _ = runtime.pump(record.id).await.unwrap();
+    (store, record.id, runtime)
+}
+
+#[tokio::test]
+async fn external_agent_tool_call_completes_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, run_id, runtime) = start_runtime(external_workflow(), dir.path()).await;
+    let database = store.path().to_path_buf();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forseti-mcp"));
+    command.args([
+        "--database",
+        database.to_string_lossy().as_ref(),
+        "--run-id",
+        &run_id.0.to_string(),
+        "--agent-id",
+        "researcher",
+    ]);
+    let mut client = ForsetiClient::spawn(command).await.unwrap();
+    let tools = client.list_tools().await.unwrap();
+    assert!(tools.tools.iter().any(|tool| tool.name == "echo"));
+    assert!(
+        tools
+            .tools
+            .iter()
+            .any(|tool| tool.name == "forseti_current_tasks")
+    );
+    let response = client.current_tasks().await.unwrap();
+    let body = response.structured_content.unwrap();
+    let task = body["tasks"].as_array().unwrap().first().unwrap().clone();
+    assert_eq!(task["agent_id"], "researcher");
+    let task_id = task["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let result = client
+        .call_tool(
+            "echo",
+            serde_json::json!({
+                "task_id": task_id,
+                "arguments": {"value": "hello"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let output = result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
+        .collect::<String>();
+    assert!(output.contains("hello"));
+    let complete = client
+        .complete(task_id, "external agent completed")
+        .await
+        .unwrap();
+    assert_ne!(complete.is_error, Some(true));
+    client.close().await.unwrap();
+    let run = store.load_run(run_id).unwrap();
+    assert_eq!(run.lifecycle, forseti::store::RunLifecycle::Completed);
+    let output = run
+        .workflow
+        .nodes
+        .values()
+        .find(|node| matches!(node.kind, NodeKind::TextOutput))
+        .unwrap();
+    let runner = run.external_runner.unwrap();
+    let received = runner.node_run(output.id).unwrap().received[0]
+        .value
+        .clone();
+    assert!(
+        matches!(received.as_ref(), forseti::model::Value::Text(text) if text == "external agent completed")
+    );
+    let calls = store.list_calls(run_id).unwrap();
+    assert_eq!(calls[0].status, CallStatus::Succeeded);
+    runtime.recover(run_id).unwrap();
+}
+
+#[tokio::test]
+async fn current_tasks_pumps_due_delegation_and_wrong_calls_are_tool_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, run_id, runtime) = start_runtime(external_workflow(), dir.path()).await;
+    runtime
+        .delegate(
+            run_id,
+            None,
+            forseti::external::DelegateSpec {
+                title: "scheduled".into(),
+                instructions: "run later".into(),
+                agent_ids: vec!["researcher".into()],
+                flow: forseti::model::GroupFlow::Sequential,
+                start: forseti::model::StartPolicy::ScheduledAt(0),
+                reviews: ReviewRequirements::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forseti-mcp"));
+    command.args([
+        "--database",
+        store.path().to_string_lossy().as_ref(),
+        "--run-id",
+        &run_id.0.to_string(),
+        "--agent-id",
+        "researcher",
+    ]);
+    let mut client = ForsetiClient::spawn(command).await.unwrap();
+    let response = client.current_tasks().await.unwrap();
+    let tasks = response.structured_content.unwrap()["tasks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        tasks
+            .iter()
+            .any(|task| task["title"] == "scheduled" && task["stage"] == "active"),
+        "current_tasks did not pump the due group: {tasks:?}"
+    );
+    let wrong_task = client
+        .call_tool(
+            "echo",
+            serde_json::json!({
+                "task_id": uuid::Uuid::new_v4(),
+                "arguments": {"value": "wrong"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_task.is_error, Some(true), "{wrong_task:?}");
+    let task_id = tasks.iter().find(|task| task["stage"] == "active").unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let unknown = client
+        .call_tool(
+            "not_connected",
+            serde_json::json!({"task_id": task_id, "arguments": {}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown.is_error, Some(true), "{unknown:?}");
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn denied_policy_never_spawns_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("spawned");
+    let mut workflow = external_workflow();
+    workflow.policy = WorkflowPolicy::default();
+    if let Some(NodeKind::Tool(tool)) = workflow
+        .nodes
+        .values_mut()
+        .find(|node| matches!(node.kind, NodeKind::Tool(_)))
+        .map(|node| &mut node.kind)
+    {
+        tool.program = "/bin/sh".into();
+        tool.args = vec![
+            "-c".into(),
+            format!("printf spawned > {}", marker.display()),
+        ];
+    }
+    let (store, run_id, _runtime) = start_runtime(workflow, dir.path()).await;
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forseti-mcp"));
+    command.args([
+        "--database",
+        store.path().to_string_lossy().as_ref(),
+        "--run-id",
+        &run_id.0.to_string(),
+        "--agent-id",
+        "researcher",
+    ]);
+    let mut client = ForsetiClient::spawn(command).await.unwrap();
+    let response = client.current_tasks().await.unwrap();
+    let task = response.structured_content.unwrap()["tasks"][0].clone();
+    let task_id = task["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let result = client
+        .call_tool(
+            "echo",
+            serde_json::json!({
+                "task_id": task_id,
+                "arguments": {"value": "denied"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert!(!marker.exists(), "denied policy spawned a process");
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn plan_review_freeze_and_feedback_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut workflow = external_workflow();
+    if let Some(node) = workflow
+        .nodes
+        .values_mut()
+        .find(|node| matches!(node.kind, NodeKind::Agent(_)))
+    {
+        if let NodeKind::Agent(agent) = &mut node.kind {
+            agent.reviews.plan = forseti::model::ReviewMode::Required;
+        }
+    }
+    let (store, run_id, _runtime) = start_runtime(workflow, dir.path()).await;
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forseti-mcp"));
+    command.args([
+        "--database",
+        store.path().to_string_lossy().as_ref(),
+        "--run-id",
+        &run_id.0.to_string(),
+        "--agent-id",
+        "researcher",
+    ]);
+    let mut client = ForsetiClient::spawn(command).await.unwrap();
+    let response = client.current_tasks().await.unwrap();
+    let task = response.structured_content.unwrap()["tasks"][0].clone();
+    let task_id = task["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let frozen = client
+        .call_tool(
+            "echo",
+            serde_json::json!({
+                "task_id": task_id,
+                "arguments": {"value": "too early"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(frozen.is_error, Some(true));
+    let plan = client
+        .submit_plan(task_id, "line one\nline two")
+        .await
+        .unwrap();
+    assert_ne!(plan.is_error, Some(true), "{plan:?}");
+    let review_id = plan.structured_content.unwrap()["review_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    forseti::review::add_comment(
+        &store,
+        forseti::review::ReviewId(review_id),
+        forseti::review::ReviewAnchor::PlanLine { line: 2 },
+        "expand line two",
+    )
+    .unwrap();
+    forseti::review::resolve(
+        &store,
+        forseti::model::TaskId(task_id),
+        forseti::review::ReviewId(review_id),
+        false,
+        "revise",
+    )
+    .unwrap();
+    let feedback = client.current_tasks().await.unwrap();
+    let feedback = feedback.structured_content.unwrap();
+    assert!(
+        feedback["tasks"][0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["body"]
+                .as_str()
+                .is_some_and(|body| body.contains("expand line two")))
+    );
+    let plan2 = client
+        .submit_plan(task_id, "line one\nline two expanded")
+        .await
+        .unwrap();
+    let review2 = plan2.structured_content.unwrap()["review_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    forseti::review::resolve(
+        &store,
+        forseti::model::TaskId(task_id),
+        forseti::review::ReviewId(review2),
+        true,
+        "",
+    )
+    .unwrap();
+    let allowed = client
+        .call_tool(
+            "echo",
+            serde_json::json!({
+                "task_id": task_id,
+                "arguments": {"value": "approved"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(allowed.is_error, Some(true), "{allowed:?}");
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn approval_never_spawns_before_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut workflow = external_workflow();
+    workflow.policy = WorkflowPolicy {
+        default_effect: DefaultEffect::Deny,
+        rules: vec![forseti::model::PolicyRule {
+            id: "approve-echo".into(),
+            agent_ids: vec!["researcher".into()],
+            tool_names: vec!["echo".into()],
+            argument_schema: serde_json::json!({"type":"object"}),
+            effect: forseti::model::RuleEffect::RequireApproval,
+        }],
+        ..WorkflowPolicy::default()
+    };
+    let (store, run_id, runtime) = start_runtime(workflow, dir.path()).await;
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forseti-mcp"));
+    command.args([
+        "--database",
+        store.path().to_string_lossy().as_ref(),
+        "--run-id",
+        &run_id.0.to_string(),
+        "--agent-id",
+        "researcher",
+    ]);
+    let mut client = ForsetiClient::spawn(command).await.unwrap();
+    let response = client.current_tasks().await.unwrap();
+    let task = response.structured_content.unwrap()["tasks"][0].clone();
+    let task_id = task["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    forseti::task::send_user_message(
+        &store,
+        run_id,
+        forseti::model::TaskId(task_id),
+        "interactive follow-up",
+    )
+    .unwrap();
+    let with_chat = client.current_tasks().await.unwrap();
+    assert!(
+        with_chat.structured_content.unwrap()["tasks"][0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["body"] == "interactive follow-up")
+    );
+    let approver = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            for _ in 0..40 {
+                let approvals = store.list_approvals(run_id).unwrap();
+                if let Some(approval) = approvals.first() {
+                    assert_eq!(approval.status, forseti::store::ApprovalStatus::Pending);
+                    let calls = store.list_calls(run_id).unwrap();
+                    assert_eq!(calls[0].status, CallStatus::PendingApproval);
+                    assert!(calls[0].result.is_none());
+                    store.resolve_approval(run_id, approval.id, true).unwrap();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("approval was never requested");
+        })
+    };
+    let result = client
+        .call_tool(
+            "echo",
+            serde_json::json!({
+                "task_id": task_id,
+                "arguments": {"value": "approved"}
+            }),
+        )
+        .await
+        .unwrap();
+    approver.await.unwrap();
+    assert_ne!(result.is_error, Some(true));
+    client.complete(task_id, "approved").await.unwrap();
+    client.close().await.unwrap();
+    assert_eq!(
+        store.list_calls(run_id).unwrap()[0].status,
+        CallStatus::Succeeded
+    );
+    let _ = runtime;
+}
+
+#[tokio::test]
+async fn workflow_tool_listing_and_call_returns_agent_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let child_path = dir.path().join("child.forseti.json");
+    let mut child = Workflow::default();
+    let input = child.add_node(NodeKind::AgentInput, Point::default(), None);
+    let output = child.add_node(NodeKind::AgentOutput, Point { x: 200.0, y: 0.0 }, None);
+    child
+        .connect(input, PortId::Out, output, PortId::In)
+        .unwrap();
+    forseti::files::save_workflow(&child_path, &child).unwrap();
+
+    let mut workflow = Workflow::default();
+    workflow.policy = WorkflowPolicy {
+        default_effect: DefaultEffect::Allow,
+        ..WorkflowPolicy::default()
+    };
+    let chat = workflow.add_node(
+        NodeKind::Chat {
+            text: "hello".into(),
+        },
+        Point::default(),
+        None,
+    );
+    let tool_node = workflow.add_node(
+        NodeKind::WorkflowTool(WorkflowToolDefinition {
+            name: "summarize".into(),
+            description: "Summarize text through a callable workflow".into(),
+            path: child_path.clone(),
+        }),
+        Point { x: 0.0, y: 100.0 },
+        None,
+    );
+    let agent = workflow.add_node(
+        NodeKind::Agent(AgentDefinition {
+            agent_id: "researcher".into(),
+            mode: AgentMode::External,
+            system_prompt: "work".into(),
+            reviews: ReviewRequirements::default(),
+            ..AgentDefinition::default()
+        }),
+        Point { x: 200.0, y: 0.0 },
+        None,
+    );
+    let output_node = workflow.add_node(NodeKind::TextOutput, Point { x: 400.0, y: 0.0 }, None);
+    workflow
+        .connect(chat, PortId::Out, agent, PortId::In)
+        .unwrap();
+    workflow
+        .connect(tool_node, PortId::Tools, agent, PortId::Tools)
+        .unwrap();
+    workflow
+        .connect(agent, PortId::Out, output_node, PortId::In)
+        .unwrap();
+    let (store, run_id, _runtime) = start_runtime(workflow, dir.path()).await;
+
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forseti-mcp"));
+    command.args([
+        "--database",
+        store.path().to_string_lossy().as_ref(),
+        "--run-id",
+        &run_id.0.to_string(),
+        "--agent-id",
+        "researcher",
+    ]);
+    let mut client = ForsetiClient::spawn(command).await.unwrap();
+    let tools = client.list_tools().await.unwrap();
+    let summarize = tools
+        .tools
+        .iter()
+        .find(|tool| tool.name == "summarize")
+        .expect("workflow tool listed");
+    let schema = serde_json::to_value(&summarize.input_schema).expect("schema value");
+    assert_eq!(schema["required"], serde_json::json!(["input"]));
+    assert_eq!(schema["properties"]["input"]["type"], "string");
+
+    let response = client.current_tasks().await.unwrap();
+    let body = response.structured_content.unwrap();
+    let task_id = body["tasks"].as_array().unwrap()[0]["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let result = client
+        .call_tool(
+            "summarize",
+            serde_json::json!({
+                "task_id": task_id,
+                "arguments": {"input": "keep this"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let output_text = result
+        .content
+        .iter()
+        .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
+        .collect::<String>();
+    assert_eq!(output_text, "keep this");
+
+    let children = store
+        .list_runs()
+        .unwrap()
+        .into_iter()
+        .filter(|run| run.parent.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].lifecycle, forseti::store::RunLifecycle::Completed);
+    assert_eq!(children[0].parent.expect("parent link").run_id, run_id);
+
+    let complete = client.complete(task_id, "done").await.unwrap();
+    assert_ne!(complete.is_error, Some(true));
+    client.close().await.unwrap();
+    assert_eq!(
+        store.load_run(run_id).unwrap().lifecycle,
+        forseti::store::RunLifecycle::Completed
+    );
+}

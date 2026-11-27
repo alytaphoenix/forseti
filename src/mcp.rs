@@ -1,0 +1,533 @@
+use std::{borrow::Cow, path::PathBuf, sync::Arc};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rmcp::{
+    ErrorData as McpError, RoleServer, ServerHandler,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, JsonObject,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    },
+    service::RequestContext,
+};
+use serde_json::{Value as Json, json};
+
+use crate::{
+    broker::Broker,
+    dispatch::{RunServices, ToolDispatcher},
+    external::{DelegateSpec, ExternalRuntime, agent_catalog},
+    model::{
+        AgentTool, GroupFlow, GroupId, ReviewMode, ReviewRequirements, RunId, StartPolicy, TaskId,
+    },
+    review::ReviewRecord,
+    store::{RunLifecycle, Store},
+    task::{TaskRecord, TaskStage},
+};
+
+pub const CONTROL_TOOLS: [&str; 8] = [
+    "forseti_current_tasks",
+    "forseti_complete",
+    "forseti_fail",
+    "forseti_submit_plan",
+    "forseti_submit_diff",
+    "forseti_delegate",
+    "forseti_start_tasks",
+    "forseti_collect_tasks",
+];
+
+#[derive(Debug, Clone)]
+pub struct BrokerConfig {
+    pub database_path: PathBuf,
+    pub run_id: RunId,
+    pub agent_id: String,
+}
+
+#[derive(Clone)]
+pub struct BrokerMcp {
+    pub config: BrokerConfig,
+    pub store: Arc<Store>,
+    pub broker: Arc<Broker>,
+    pub runtime: Arc<ExternalRuntime>,
+}
+
+impl BrokerMcp {
+    pub fn new(store: Arc<Store>, run_id: RunId, agent_id: String) -> Result<Self, String> {
+        let run = store.load_run(run_id).map_err(|error| error.to_string())?;
+        if run.lifecycle != RunLifecycle::Active {
+            return Err("run is not active".into());
+        }
+        if run.external_runner.is_none() {
+            return Err("run is not external".into());
+        }
+        let catalog = agent_catalog(&run).map_err(|error| error.to_string())?;
+        if !catalog.contains_key(&agent_id) {
+            return Err(format!("agent {agent_id} is not in this run"));
+        }
+        let broker = Arc::new(Broker::new(store.clone()));
+        let runtime = Arc::new(ExternalRuntime::new(
+            store.clone(),
+            RunServices {
+                run_id,
+                dispatcher: broker.clone(),
+            },
+        ));
+        Ok(Self {
+            config: BrokerConfig {
+                database_path: store.path().to_path_buf(),
+                run_id,
+                agent_id,
+            },
+            store,
+            broker,
+            runtime,
+        })
+    }
+
+    async fn controls(&self, params: CallToolRequestParams) -> Result<CallToolResult, String> {
+        if params.name.as_ref() == "forseti_current_tasks" {
+            return self.current_tasks_result().await;
+        }
+        let arguments = params.arguments.unwrap_or_default();
+        let value = Json::Object(arguments);
+        let result = match params.name.as_ref() {
+            "forseti_current_tasks" => unreachable!("handled above"),
+            "forseti_complete" => {
+                let task_id = required_task(&value, "task_id")?;
+                self.owned_task(task_id)?;
+                let text = required_string(&value, "text")?;
+                self.runtime
+                    .complete_task(task_id, text)
+                    .await
+                    .map(|task| json!({"stage": task.stage, "result": task.result}))
+                    .map_err(|error| error.to_string())
+            }
+            "forseti_fail" => {
+                let task_id = required_task(&value, "task_id")?;
+                self.owned_task(task_id)?;
+                let error = required_string(&value, "error")?;
+                self.runtime
+                    .fail_task(task_id, error)
+                    .await
+                    .map(|task| json!({"stage": task.stage, "error": task.error}))
+                    .map_err(|error| error.to_string())
+            }
+            "forseti_submit_plan" => {
+                let task_id = required_task(&value, "task_id")?;
+                self.owned_task(task_id)?;
+                let plan = required_string(&value, "plan")?;
+                crate::review::submit_plan(&self.store, task_id, plan)
+                    .map(|review| review_json(&review))
+                    .map_err(|error| error.to_string())
+            }
+            "forseti_submit_diff" => {
+                let task_id = required_task(&value, "task_id")?;
+                self.owned_task(task_id)?;
+                let run = self
+                    .store
+                    .load_run(self.config.run_id)
+                    .map_err(|error| error.to_string())?;
+                crate::review::submit_diff(&self.store, task_id, &run)
+                    .map(|review| review_json(&review))
+                    .map_err(|error| error.to_string())
+            }
+            "forseti_delegate" => {
+                let parent = required_task(&value, "parent_task_id")?;
+                self.owned_task(parent)?;
+                let agent_ids = value
+                    .get("agent_ids")
+                    .and_then(Json::as_array)
+                    .ok_or_else(|| "agent_ids must be an array".to_string())?
+                    .iter()
+                    .map(|id| {
+                        id.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| "agent_ids must contain strings".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let flow = match value
+                    .get("flow")
+                    .and_then(Json::as_str)
+                    .unwrap_or("sequential")
+                {
+                    "sequential" => GroupFlow::Sequential,
+                    "parallel" => GroupFlow::Parallel,
+                    _ => return Err("flow must be sequential or parallel".into()),
+                };
+                let start = parse_start(value.get("start"))?;
+                let reviews = parse_reviews(value.get("reviews"))?;
+                self.runtime
+                    .delegate(
+                        self.config.run_id,
+                        Some(parent),
+                        DelegateSpec {
+                            title: required_string(&value, "title")?.to_owned(),
+                            instructions: required_string(&value, "instructions")?.to_owned(),
+                            agent_ids,
+                            flow,
+                            start,
+                            reviews,
+                        },
+                    )
+                    .await
+                    .map(|group_id| json!({"group_id": group_id}))
+                    .map_err(|error| error.to_string())
+            }
+            "forseti_start_tasks" => {
+                let parent = required_task(&value, "parent_task_id")?;
+                self.owned_task(parent)?;
+                let group_id = required_group(&value, "group_id")?;
+                self.runtime
+                    .start_group(self.config.run_id, Some(parent), group_id)
+                    .await
+                    .map(|()| json!({"started": true}))
+                    .map_err(|error| error.to_string())
+            }
+            "forseti_collect_tasks" => {
+                let parent = required_task(&value, "parent_task_id")?;
+                self.owned_task(parent)?;
+                let group_id = required_group(&value, "group_id")?;
+                let wait = value.get("wait").and_then(Json::as_bool).unwrap_or(false);
+                self.runtime
+                    .collect_group(self.config.run_id, Some(parent), group_id, wait)
+                    .await
+                    .map(|result| serde_json::to_value(result).unwrap_or(Json::Null))
+                    .map_err(|error| error.to_string())
+            }
+            name => return Err(format!("unknown control tool: {name}")),
+        };
+        Ok(match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(error)]),
+        })
+    }
+
+    async fn current_tasks_result(&self) -> Result<CallToolResult, String> {
+        let _ = self.runtime.pump(self.config.run_id).await;
+        let tasks = self
+            .store
+            .list_tasks(self.config.run_id)
+            .map_err(|error| error.to_string())?;
+        let mut visible = Vec::new();
+        let mut images = Vec::new();
+        for task in tasks
+            .into_iter()
+            .filter(|task| task.agent_id == self.config.agent_id && task.stage.is_visible())
+        {
+            let plan = task
+                .current_plan
+                .map(|id| self.store.load_review(id))
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            let diff = task
+                .current_diff
+                .map(|id| self.store.load_review(id))
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            visible.push(task_json(&task, plan.as_ref(), diff.as_ref()));
+            for input in &task.inputs {
+                match input.value.as_ref() {
+                    crate::model::Value::Image(image) => {
+                        images.push(ContentBlock::image(
+                            STANDARD.encode(image.bytes.as_slice()),
+                            image.mime.clone(),
+                        ));
+                    }
+                    crate::model::Value::File(file)
+                        if std::str::from_utf8(&file.bytes).is_err() =>
+                    {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                            "non-UTF-8 file {} cannot be sent to an agent; route it to Media Output",
+                            file.path.display()
+                        ))]));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let structured = json!({ "tasks": visible });
+        let mut result = CallToolResult::structured(structured);
+        result.content.extend(images);
+        Ok(result)
+    }
+
+    fn owned_task(&self, task_id: TaskId) -> Result<TaskRecord, String> {
+        let task = self
+            .store
+            .load_task(task_id)
+            .map_err(|error| error.to_string())?;
+        if task.run_id != self.config.run_id || task.agent_id != self.config.agent_id {
+            return Err("task is not owned by this run and agent".into());
+        }
+        Ok(task)
+    }
+
+    fn tool_list(&self) -> Result<Vec<Tool>, McpError> {
+        let run = self.store.load_run(self.config.run_id).map_err(internal)?;
+        let catalog = agent_catalog(&run).map_err(internal)?;
+        let mut tools = catalog
+            .get(&self.config.agent_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(agent_tool)
+            .collect::<Result<Vec<_>, _>>()?;
+        tools.extend(control_tools());
+        tools.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(tools)
+    }
+}
+
+impl ServerHandler for BrokerMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions("Forseti brokered tools. Call forseti_current_tasks before working.")
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
+        async move {
+            let mut result = ListToolsResult::default();
+            result.tools = self.tool_list()?;
+            Ok(result)
+        }
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if CONTROL_TOOLS.contains(&request.name.as_ref()) {
+            return self
+                .controls(request)
+                .await
+                .map(Into::into)
+                .map_err(internal);
+        }
+        let arguments = request.arguments.unwrap_or_default();
+        let envelope = Json::Object(arguments);
+        let task_id = match required_task(&envelope, "task_id") {
+            Ok(task_id) => task_id,
+            Err(error) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(error)]).into());
+            }
+        };
+        let task = match self.owned_task(task_id) {
+            Ok(task) => task,
+            Err(error) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(error)]).into());
+            }
+        };
+        if task.stage != TaskStage::Active {
+            return Ok(
+                CallToolResult::error(vec![ContentBlock::text("task is not active")]).into(),
+            );
+        }
+        let Some(tool) = task
+            .tools
+            .iter()
+            .find(|tool| tool.name() == request.name.as_ref())
+            .cloned()
+        else {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "tool {} is not connected to task {task_id:?}",
+                request.name
+            ))])
+            .into());
+        };
+        let Some(arguments) = envelope.get("arguments").cloned() else {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "arguments object is required",
+            )])
+            .into());
+        };
+        let result = self
+            .broker
+            .dispatch(crate::dispatch::ToolInvocation {
+                run_id: self.config.run_id,
+                task_id: Some(task_id),
+                node_id: task.node_id,
+                agent_id: self.config.agent_id.clone(),
+                tool,
+                arguments,
+            })
+            .await;
+        let mut response = CallToolResult::success(vec![ContentBlock::text(result.content)]);
+        response.is_error = Some(result.is_error);
+        Ok(response.into())
+    }
+}
+
+fn agent_tool(tool: AgentTool) -> Result<Tool, McpError> {
+    let schema = serde_json::from_value::<JsonObject>(tool.parameters().clone())
+        .map_err(|error| McpError::internal_error(format!("invalid tool schema: {error}"), None))?;
+    Ok(Tool::new(
+        Cow::Owned(tool.name().to_owned()),
+        Cow::Owned(tool.description().to_owned()),
+        Arc::new(schema),
+    ))
+}
+
+fn control_tools() -> Vec<Tool> {
+    let definitions = [
+        (
+            "forseti_current_tasks",
+            "List active tasks, inputs, messages, and review state for this agent.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+        ),
+        (
+            "forseti_complete",
+            "Complete one active task.",
+            json!({"type":"object","properties":{"task_id":{"type":"string","format":"uuid"},"text":{"type":"string"}},"required":["task_id","text"],"additionalProperties":false}),
+        ),
+        (
+            "forseti_fail",
+            "Fail one active task without failing sibling tasks.",
+            json!({"type":"object","properties":{"task_id":{"type":"string","format":"uuid"},"error":{"type":"string"}},"required":["task_id","error"],"additionalProperties":false}),
+        ),
+        (
+            "forseti_submit_plan",
+            "Submit a plan version for review.",
+            json!({"type":"object","properties":{"task_id":{"type":"string","format":"uuid"},"plan":{"type":"string"}},"required":["task_id","plan"],"additionalProperties":false}),
+        ),
+        (
+            "forseti_submit_diff",
+            "Capture and submit the current git diff for review.",
+            json!({"type":"object","properties":{"task_id":{"type":"string","format":"uuid"}},"required":["task_id"],"additionalProperties":false}),
+        ),
+        (
+            "forseti_delegate",
+            "Create a child group of external agents.",
+            json!({"type":"object","properties":{"parent_task_id":{"type":"string","format":"uuid"},"title":{"type":"string"},"instructions":{"type":"string"},"agent_ids":{"type":"array","items":{"type":"string"}},"flow":{"type":"string","enum":["sequential","parallel"]},"start":{},"reviews":{}},"required":["parent_task_id","title","instructions","agent_ids","flow"],"additionalProperties":false}),
+        ),
+        (
+            "forseti_start_tasks",
+            "Start a deferred direct child group.",
+            json!({"type":"object","properties":{"parent_task_id":{"type":"string","format":"uuid"},"group_id":{"type":"string","format":"uuid"}},"required":["parent_task_id","group_id"],"additionalProperties":false}),
+        ),
+        (
+            "forseti_collect_tasks",
+            "Collect declaration-ordered results from a direct child group.",
+            json!({"type":"object","properties":{"parent_task_id":{"type":"string","format":"uuid"},"group_id":{"type":"string","format":"uuid"},"wait":{"type":"boolean"}},"required":["parent_task_id","group_id"],"additionalProperties":false}),
+        ),
+    ];
+    definitions
+        .into_iter()
+        .map(|(name, description, schema)| {
+            let schema = serde_json::from_value::<JsonObject>(schema).expect("control schema");
+            Tool::new(
+                Cow::Borrowed(name),
+                Cow::Borrowed(description),
+                Arc::new(schema),
+            )
+        })
+        .collect()
+}
+
+fn task_json(task: &TaskRecord, plan: Option<&ReviewRecord>, diff: Option<&ReviewRecord>) -> Json {
+    json!({
+        "task_id": task.id,
+        "group_id": task.group_id,
+        "node_id": task.node_id,
+        "parent_task_id": task.parent_task_id,
+        "depth": task.depth,
+        "agent_id": task.agent_id,
+        "title": task.title,
+        "instructions": task.instructions,
+        "stage": task.stage,
+        "inputs": task.inputs.iter().map(|input| json!({
+            "source": input.source_title,
+            "kind": input.value.data_type(),
+            "text": match input.value.as_ref() {
+                crate::model::Value::Text(text) => Some(text.clone()),
+                crate::model::Value::Boolean(value) => Some(value.to_string()),
+                crate::model::Value::File(file) => {
+                    std::str::from_utf8(&file.bytes).ok().map(str::to_owned)
+                }
+                crate::model::Value::Image(_) => None,
+            }
+        })).collect::<Vec<_>>(),
+        "messages": task.messages,
+        "plan": plan.map(review_json),
+        "diff": diff.map(review_json),
+    })
+}
+
+fn review_json(review: &ReviewRecord) -> Json {
+    json!({
+        "review_id": review.id,
+        "kind": review.kind,
+        "version": review.version,
+        "status": review.status,
+        "comments": review.comments,
+        "overall_note": review.overall_note,
+    })
+}
+
+fn required_task(value: &Json, key: &str) -> Result<TaskId, String> {
+    value
+        .get(key)
+        .and_then(Json::as_str)
+        .ok_or_else(|| format!("{key} is required"))
+        .and_then(|value| {
+            uuid::Uuid::parse_str(value)
+                .map(TaskId)
+                .map_err(|error| error.to_string())
+        })
+}
+
+fn required_group(value: &Json, key: &str) -> Result<GroupId, String> {
+    value
+        .get(key)
+        .and_then(Json::as_str)
+        .ok_or_else(|| format!("{key} is required"))
+        .and_then(|value| {
+            uuid::Uuid::parse_str(value)
+                .map(GroupId)
+                .map_err(|error| error.to_string())
+        })
+}
+
+fn required_string<'a>(value: &'a Json, key: &str) -> Result<&'a str, String> {
+    value
+        .get(key)
+        .and_then(Json::as_str)
+        .ok_or_else(|| format!("{key} is required"))
+}
+
+fn parse_start(value: Option<&Json>) -> Result<StartPolicy, String> {
+    let Some(value) = value else {
+        return Ok(StartPolicy::Immediate);
+    };
+    match value.get("type").and_then(Json::as_str) {
+        Some("immediate") => Ok(StartPolicy::Immediate),
+        Some("manual") => Ok(StartPolicy::Manual),
+        Some("scheduled_at") => value
+            .get("unix_ms")
+            .and_then(Json::as_i64)
+            .map(StartPolicy::ScheduledAt)
+            .ok_or_else(|| "scheduled_at requires unix_ms".into()),
+        _ => Err("start must be immediate, manual, or scheduled_at".into()),
+    }
+}
+
+fn parse_reviews(value: Option<&Json>) -> Result<ReviewRequirements, String> {
+    let Some(value) = value else {
+        return Ok(ReviewRequirements::default());
+    };
+    let mode = |key: &str| match value.get(key).and_then(Json::as_str) {
+        None | Some("off") => Ok(ReviewMode::Off),
+        Some("required") => Ok(ReviewMode::Required),
+        _ => Err(format!("reviews.{key} must be off or required")),
+    };
+    Ok(ReviewRequirements {
+        plan: mode("plan")?,
+        diff: mode("diff")?,
+    })
+}
+
+fn internal(error: impl std::fmt::Display) -> McpError {
+    McpError::internal_error(error.to_string(), None)
+}

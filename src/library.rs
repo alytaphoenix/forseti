@@ -1,0 +1,806 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::files;
+use crate::model::{NodeBlueprint, NodeKind};
+
+pub const LIBRARY_FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TemplateId(pub String);
+
+impl TemplateId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeTemplate {
+    pub id: TemplateId,
+    pub name: String,
+    pub description: String,
+    pub blueprint: NodeBlueprint,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryFile {
+    pub format_version: u32,
+    pub next_template_id: u64,
+    pub custom_templates: BTreeMap<TemplateId, NodeTemplate>,
+    pub favorite_template_ids: Vec<TemplateId>,
+}
+
+impl Default for LibraryFile {
+    fn default() -> Self {
+        Self {
+            format_version: LIBRARY_FORMAT_VERSION,
+            next_template_id: 1,
+            custom_templates: BTreeMap::new(),
+            favorite_template_ids: default_favorite_ids(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LibraryError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplateCatalog {
+    builtins: Vec<NodeTemplate>,
+    file: LibraryFile,
+}
+
+impl TemplateCatalog {
+    pub fn new(file: LibraryFile) -> Self {
+        Self {
+            builtins: builtin_templates(),
+            file,
+        }
+    }
+
+    pub fn read_only() -> Self {
+        Self::new(LibraryFile {
+            favorite_template_ids: default_favorite_ids(),
+            ..LibraryFile::default()
+        })
+    }
+
+    pub fn file(&self) -> &LibraryFile {
+        &self.file
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &NodeTemplate> {
+        self.builtins
+            .iter()
+            .chain(self.file.custom_templates.values())
+    }
+
+    pub fn get(&self, id: &TemplateId) -> Option<&NodeTemplate> {
+        self.all().find(|template| template.id == *id)
+    }
+
+    pub fn favorite_ids(&self) -> &[TemplateId] {
+        &self.file.favorite_template_ids
+    }
+
+    pub fn favorites(&self) -> Vec<NodeTemplate> {
+        self.file
+            .favorite_template_ids
+            .iter()
+            .filter_map(|id| self.get(id))
+            .cloned()
+            .collect()
+    }
+
+    pub fn create(
+        &self,
+        name: &str,
+        description: &str,
+        blueprint: NodeBlueprint,
+    ) -> Result<(LibraryFile, NodeTemplate), LibraryError> {
+        let mut file = self.file.clone();
+        let name = validate_new_name(self, name)?;
+        let id = allocate_id(&mut file)?;
+        validate_blueprint(&blueprint).map_err(LibraryError::Invalid)?;
+        let template = NodeTemplate {
+            id: id.clone(),
+            name,
+            description: description.trim().to_owned(),
+            blueprint,
+        };
+        file.custom_templates.insert(id.clone(), template.clone());
+        Ok((file, template))
+    }
+
+    pub fn duplicate(&self, id: &TemplateId) -> Result<(LibraryFile, NodeTemplate), LibraryError> {
+        let source = self
+            .get(id)
+            .ok_or_else(|| LibraryError::Invalid("template does not exist".into()))?
+            .clone();
+        let mut file = self.file.clone();
+        let name = unique_name(self, &format!("{} Copy", source.name));
+        let new_id = allocate_id(&mut file)?;
+        let template = NodeTemplate {
+            id: new_id.clone(),
+            name,
+            description: source.description,
+            blueprint: source.blueprint,
+        };
+        file.custom_templates
+            .insert(new_id.clone(), template.clone());
+        Ok((file, template))
+    }
+
+    pub fn delete(&self, id: &TemplateId) -> Result<LibraryFile, LibraryError> {
+        if !self.file.custom_templates.contains_key(id) {
+            return Err(LibraryError::Invalid(
+                "built-in templates cannot be deleted".into(),
+            ));
+        }
+        let mut file = self.file.clone();
+        file.custom_templates.remove(id);
+        file.favorite_template_ids.retain(|favorite| favorite != id);
+        Ok(file)
+    }
+
+    pub fn pin(&self, id: &TemplateId) -> Result<LibraryFile, LibraryError> {
+        if self.get(id).is_none() {
+            return Err(LibraryError::Invalid("template does not exist".into()));
+        }
+        let mut file = self.file.clone();
+        if !file.favorite_template_ids.contains(id) {
+            file.favorite_template_ids.push(id.clone());
+        }
+        Ok(file)
+    }
+
+    pub fn unpin(&self, id: &TemplateId) -> Result<LibraryFile, LibraryError> {
+        let mut file = self.file.clone();
+        file.favorite_template_ids.retain(|favorite| favorite != id);
+        Ok(file)
+    }
+}
+
+pub fn library_path() -> PathBuf {
+    directories::ProjectDirs::from("com", "Forseti", "Forseti")
+        .expect("Forseti config directory")
+        .config_dir()
+        .join("library.json")
+}
+
+pub fn load_library(path: &Path) -> Result<LibraryFile, LibraryError> {
+    if !path.exists() {
+        return Ok(LibraryFile::default());
+    }
+    let file: LibraryFile = serde_json::from_slice(&std::fs::read(path)?)?;
+    validate_library_file(&file)?;
+    Ok(file)
+}
+
+pub fn save_library(path: &Path, file: &LibraryFile) -> Result<(), LibraryError> {
+    validate_library_file(file)?;
+    files::write_atomic(path, serde_json::to_vec_pretty(file)?.as_slice())?;
+    Ok(())
+}
+
+fn validate_library_file(file: &LibraryFile) -> Result<(), LibraryError> {
+    if file.format_version != LIBRARY_FORMAT_VERSION {
+        return Err(LibraryError::Invalid(format!(
+            "unsupported library format version {}",
+            file.format_version
+        )));
+    }
+    if file.next_template_id == 0 || file.next_template_id == u64::MAX {
+        return Err(LibraryError::Invalid(
+            "library next_template_id is invalid".into(),
+        ));
+    }
+    let mut names: BTreeSet<String> = builtin_templates()
+        .into_iter()
+        .map(|template| normalize_name(&template.name))
+        .collect();
+    for (key, template) in &file.custom_templates {
+        if key != &template.id {
+            return Err(LibraryError::Invalid(format!(
+                "library map key {} does not match template id",
+                key.as_str()
+            )));
+        }
+        if !template.id.as_str().starts_with("user:") {
+            return Err(LibraryError::Invalid(
+                "custom template IDs must use the user: prefix".into(),
+            ));
+        }
+        let numeric = template.id.as_str()["user:".len()..]
+            .parse::<u64>()
+            .map_err(|_| {
+                LibraryError::Invalid(format!(
+                    "invalid custom template id {}",
+                    template.id.as_str()
+                ))
+            })?;
+        if template.id.as_str() != format!("user:{numeric}") {
+            return Err(LibraryError::Invalid(
+                "custom template id is not canonical".into(),
+            ));
+        }
+        if numeric >= file.next_template_id {
+            return Err(LibraryError::Invalid(
+                "custom template id is not below next_template_id".into(),
+            ));
+        }
+        if template.name.trim().is_empty() {
+            return Err(LibraryError::Invalid(
+                "template names must not be blank".into(),
+            ));
+        }
+        if !names.insert(normalize_name(&template.name)) {
+            return Err(LibraryError::Invalid(format!(
+                "duplicate template name {}",
+                template.name
+            )));
+        }
+        validate_blueprint(&template.blueprint).map_err(LibraryError::Invalid)?;
+    }
+    let mut favorites = BTreeSet::new();
+    for id in &file.favorite_template_ids {
+        if !favorites.insert(id.clone()) {
+            return Err(LibraryError::Invalid(
+                "duplicate favorite template id".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_blueprint(blueprint: &NodeBlueprint) -> Result<(), String> {
+    match &blueprint.kind {
+        NodeKind::Scope {
+            max_file_bytes,
+            max_total_bytes,
+            ..
+        } if *max_file_bytes == 0 || *max_total_bytes == 0 => {
+            Err("scope byte limits must be greater than zero".into())
+        }
+        NodeKind::Tool(tool) => {
+            if !regex::Regex::new(r"^[A-Za-z0-9_-]{1,64}$")
+                .expect("tool name regex")
+                .is_match(&tool.name)
+            {
+                return Err(
+                    "tool name must contain only letters, numbers, underscore, or hyphen".into(),
+                );
+            }
+            if tool.timeout_secs == 0 || tool.timeout_secs > 300 {
+                return Err("tool timeout must be between 1 and 300 seconds".into());
+            }
+            if !tool.parameters.is_object() {
+                return Err("tool parameter schema must be a JSON object".into());
+            }
+            Ok(())
+        }
+        NodeKind::WorkflowTool(tool) => {
+            if !regex::Regex::new(r"^[A-Za-z0-9_-]{1,64}$")
+                .expect("workflow tool name regex")
+                .is_match(&tool.name)
+            {
+                return Err(
+                    "tool name must contain only letters, numbers, underscore, or hyphen".into(),
+                );
+            }
+            Ok(())
+        }
+        NodeKind::Conditional {
+            predicate: crate::model::Predicate::Matches(pattern),
+        } => {
+            regex::Regex::new(pattern)
+                .map_err(|error| format!("invalid conditional regex: {error}"))?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_new_name(catalog: &TemplateCatalog, name: &str) -> Result<String, LibraryError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(LibraryError::Invalid(
+            "template name must not be blank".into(),
+        ));
+    }
+    let normalized = normalize_name(name);
+    if catalog
+        .all()
+        .any(|template| normalize_name(&template.name) == normalized)
+    {
+        return Err(LibraryError::Invalid(format!(
+            "a template named {name} already exists"
+        )));
+    }
+    Ok(name.to_owned())
+}
+
+fn unique_name(catalog: &TemplateCatalog, base: &str) -> String {
+    let existing: BTreeSet<String> = catalog
+        .all()
+        .map(|template| normalize_name(&template.name))
+        .collect();
+    let normalized_base = normalize_name(base);
+    if !existing.contains(&normalized_base) {
+        return base.to_owned();
+    }
+    (2_u64..)
+        .find_map(|suffix| {
+            let candidate = format!("{base} {suffix}");
+            (!existing.contains(&normalize_name(&candidate))).then_some(candidate)
+        })
+        .expect("u64 template-name suffix exhausted")
+}
+
+fn normalize_name(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+fn allocate_id(file: &mut LibraryFile) -> Result<TemplateId, LibraryError> {
+    let id = TemplateId::new(format!("user:{}", file.next_template_id));
+    if file.custom_templates.contains_key(&id) {
+        return Err(LibraryError::Invalid(
+            "the next template id collides with an existing template".into(),
+        ));
+    }
+    if file.next_template_id == u64::MAX {
+        return Err(LibraryError::Invalid(
+            "library template-id space is exhausted".into(),
+        ));
+    }
+    file.next_template_id += 1;
+    Ok(id)
+}
+
+fn default_favorite_ids() -> Vec<TemplateId> {
+    [
+        "builtin:chat",
+        "builtin:agent-input",
+        "builtin:agent-auto",
+        "builtin:tool-command",
+        "builtin:output-text",
+        "builtin:agent-output",
+    ]
+    .into_iter()
+    .map(TemplateId::new)
+    .collect()
+}
+
+pub fn builtin_templates() -> Vec<NodeTemplate> {
+    let entries: [(&str, &str, &str, NodeKind); 25] = [
+        (
+            "builtin:chat",
+            "Chat",
+            "Send typed text into a workflow.",
+            NodeKind::Chat {
+                text: String::new(),
+            },
+        ),
+        (
+            "builtin:image",
+            "Image",
+            "Load a PNG, JPEG, GIF, or WebP image.",
+            NodeKind::Image {
+                path: PathBuf::new(),
+            },
+        ),
+        (
+            "builtin:scope",
+            "Scope",
+            "Collect repository-aware UTF-8 scope into one text value.",
+            NodeKind::Scope {
+                root: PathBuf::new(),
+                max_file_bytes: 262_144,
+                max_total_bytes: 2_097_152,
+            },
+        ),
+        (
+            "builtin:media",
+            "Media",
+            "Read any file as a media value.",
+            NodeKind::Media {
+                path: PathBuf::new(),
+            },
+        ),
+        (
+            "builtin:agent-auto",
+            "Switchyard Auto Agent",
+            "Route between efficient and capable OpenAI-compatible models.",
+            NodeKind::Agent(crate::model::AgentDefinition::default()),
+        ),
+        (
+            "builtin:agent-external",
+            "External MCP Agent",
+            "Run a deferred external agent through the Forseti MCP broker.",
+            NodeKind::Agent(crate::model::AgentDefinition {
+                agent_id: "researcher".into(),
+                mode: crate::model::AgentMode::External,
+                ..crate::model::AgentDefinition::default()
+            }),
+        ),
+        (
+            "builtin:agent-group",
+            "Agent Group",
+            "Run declared external agents sequentially or concurrently.",
+            NodeKind::AgentGroup(crate::model::AgentGroupDefinition {
+                members: vec![crate::model::AgentMember {
+                    agent_id: "researcher".into(),
+                    instructions: "Complete the assigned work.".into(),
+                }],
+                ..crate::model::AgentGroupDefinition::default()
+            }),
+        ),
+        (
+            "builtin:tool-command",
+            "Command Tool",
+            "Expose a local command to one or more agents.",
+            NodeKind::Tool(crate::model::CommandTool::default()),
+        ),
+        (
+            "builtin:logic-and",
+            "Logic And",
+            "Require every received Boolean decision.",
+            NodeKind::Logic {
+                operation: crate::model::LogicOperation::And,
+            },
+        ),
+        (
+            "builtin:logic-or",
+            "Logic Or",
+            "Require at least one received Boolean decision.",
+            NodeKind::Logic {
+                operation: crate::model::LogicOperation::Or,
+            },
+        ),
+        (
+            "builtin:logic-xor",
+            "Logic Xor",
+            "Succeed for an odd number of true decisions.",
+            NodeKind::Logic {
+                operation: crate::model::LogicOperation::Xor,
+            },
+        ),
+        (
+            "builtin:logic-not",
+            "Logic Not",
+            "Invert exactly one Boolean decision.",
+            NodeKind::Logic {
+                operation: crate::model::LogicOperation::Not,
+            },
+        ),
+        (
+            "builtin:conditional-contains",
+            "Conditional Contains",
+            "Route text that contains a case-sensitive phrase.",
+            NodeKind::Conditional {
+                predicate: crate::model::Predicate::Contains(String::new()),
+            },
+        ),
+        (
+            "builtin:conditional-equals",
+            "Conditional Equals",
+            "Route text that exactly equals a phrase.",
+            NodeKind::Conditional {
+                predicate: crate::model::Predicate::Equals(String::new()),
+            },
+        ),
+        (
+            "builtin:conditional-matches",
+            "Conditional Matches",
+            "Route text matching a regular expression.",
+            NodeKind::Conditional {
+                predicate: crate::model::Predicate::Matches(String::new()),
+            },
+        ),
+        (
+            "builtin:conditional-is-empty",
+            "Conditional Is Empty",
+            "Route empty text.",
+            NodeKind::Conditional {
+                predicate: crate::model::Predicate::IsEmpty,
+            },
+        ),
+        (
+            "builtin:conditional-is-true",
+            "Conditional Is True",
+            "Route true Boolean decisions.",
+            NodeKind::Conditional {
+                predicate: crate::model::Predicate::IsTrue,
+            },
+        ),
+        (
+            "builtin:human-gate",
+            "Human Gate",
+            "Pause for explicit approval or rejection.",
+            NodeKind::HumanGate {
+                instructions: String::new(),
+            },
+        ),
+        (
+            "builtin:output-text",
+            "Text Output",
+            "Display text or boolean results.",
+            NodeKind::TextOutput,
+        ),
+        (
+            "builtin:output-code",
+            "Code Output",
+            "Display text as highlighted code.",
+            NodeKind::CodeOutput {
+                language: "rust".into(),
+            },
+        ),
+        (
+            "builtin:output-image",
+            "Image Output",
+            "Display and save received images.",
+            NodeKind::ImageOutput,
+        ),
+        (
+            "builtin:output-media",
+            "Media Output",
+            "Display and save received files.",
+            NodeKind::MediaOutput,
+        ),
+        (
+            "builtin:agent-input",
+            "In From Agent",
+            "Receive text from the agent that invoked this workflow.",
+            NodeKind::AgentInput,
+        ),
+        (
+            "builtin:agent-output",
+            "Out To Agent",
+            "Return text to the agent that invoked this workflow.",
+            NodeKind::AgentOutput,
+        ),
+        (
+            "builtin:workflow-tool",
+            "Workflow Tool",
+            "Expose a saved callable workflow to an agent.",
+            NodeKind::WorkflowTool(crate::model::WorkflowToolDefinition::default()),
+        ),
+    ];
+    entries
+        .into_iter()
+        .map(|(id, name, description, kind)| NodeTemplate {
+            id: TemplateId::new(id),
+            name: name.into(),
+            description: description.into(),
+            blueprint: NodeBlueprint::new(kind),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AgentDefinition, CommandTool, WorkflowToolDefinition};
+    use tempfile::TempDir;
+
+    #[test]
+    fn custom_agent_and_tool_round_trip_with_ordered_favorites() {
+        let root = TempDir::new().expect("tempdir");
+        let path = root.path().join("library.json");
+        let mut initial = LibraryFile::default();
+        initial.favorite_template_ids.clear();
+        let catalog = TemplateCatalog::new(initial);
+        let (file, agent) = catalog
+            .create(
+                "Agent preset",
+                "capable",
+                NodeBlueprint::new(NodeKind::Agent(AgentDefinition {
+                    base_url: "http://localhost".into(),
+                    api_key_env: "TEST_KEY".into(),
+                    efficient_model: "small".into(),
+                    capable_model: "large".into(),
+                    system_prompt: "think".into(),
+                    ..AgentDefinition::default()
+                })),
+            )
+            .expect("create agent");
+        let catalog = TemplateCatalog::new(file);
+        let (file, tool) = catalog
+            .create(
+                "Tool preset",
+                "echo",
+                NodeBlueprint::new(NodeKind::Tool(CommandTool {
+                    name: "echo".into(),
+                    description: "Echo".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                    program: "/bin/cat".into(),
+                    args: vec!["one".into()],
+                    working_dir: Some("/tmp".into()),
+                    timeout_secs: 12,
+                })),
+            )
+            .expect("create tool");
+        let catalog = TemplateCatalog::new(file);
+        let file = catalog.pin(&agent.id).expect("pin agent");
+        let file = TemplateCatalog::new(file).pin(&tool.id).expect("pin tool");
+        save_library(&path, &file).expect("save");
+        let loaded = load_library(&path).expect("load");
+        assert_eq!(loaded, file);
+        assert_eq!(TemplateCatalog::new(loaded).favorites(), vec![agent, tool]);
+    }
+
+    #[test]
+    fn builtins_are_regenerated_and_deleting_custom_entry_removes_favorite() {
+        let root = TempDir::new().expect("tempdir");
+        let path = root.path().join("library.json");
+        let catalog = TemplateCatalog::new(LibraryFile::default());
+        let (file, custom) = catalog
+            .create("Custom", "", NodeBlueprint::new(NodeKind::TextOutput))
+            .expect("create");
+        let catalog = TemplateCatalog::new(file);
+        let file = catalog.pin(&custom.id).expect("pin");
+        save_library(&path, &file).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert!(
+            json["custom_templates"]
+                .as_object()
+                .expect("custom map")
+                .keys()
+                .all(|id| !id.starts_with("builtin:"))
+        );
+
+        let catalog = TemplateCatalog::new(load_library(&path).expect("load"));
+        let file = catalog.delete(&custom.id).expect("delete");
+        assert!(!file.favorite_template_ids.contains(&custom.id));
+        assert!(!file.custom_templates.contains_key(&custom.id));
+    }
+
+    #[test]
+    fn agent_boundary_builtins_and_favorites() {
+        let builtins = builtin_templates();
+        for (id, name) in [
+            ("builtin:agent-input", "In From Agent"),
+            ("builtin:agent-output", "Out To Agent"),
+            ("builtin:workflow-tool", "Workflow Tool"),
+        ] {
+            assert!(
+                builtins
+                    .iter()
+                    .any(|template| template.id.as_str() == id && template.name == name),
+                "missing builtin {id}"
+            );
+        }
+        let catalog = TemplateCatalog::new(LibraryFile::default());
+        assert_eq!(
+            catalog
+                .favorites()
+                .iter()
+                .map(|template| template.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "builtin:chat",
+                "builtin:agent-input",
+                "builtin:agent-auto",
+                "builtin:tool-command",
+                "builtin:output-text",
+                "builtin:agent-output",
+            ]
+        );
+        assert!(
+            catalog
+                .create(
+                    "Nested workflow",
+                    "",
+                    NodeBlueprint::new(NodeKind::WorkflowTool(WorkflowToolDefinition {
+                        name: "not a valid name".into(),
+                        ..Default::default()
+                    })),
+                )
+                .is_err()
+        );
+        assert!(
+            catalog
+                .create(
+                    "Nested workflow",
+                    "",
+                    NodeBlueprint::new(NodeKind::WorkflowTool(WorkflowToolDefinition {
+                        name: "nested_summarize".into(),
+                        ..Default::default()
+                    })),
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn invalid_duplicates_versions_and_ids_are_rejected() {
+        let catalog = TemplateCatalog::new(LibraryFile::default());
+        assert!(
+            catalog
+                .create("  ", "", NodeBlueprint::new(NodeKind::TextOutput))
+                .is_err()
+        );
+        assert!(
+            catalog
+                .create("Chat", "", NodeBlueprint::new(NodeKind::TextOutput))
+                .is_err()
+        );
+        let file = LibraryFile {
+            format_version: 2,
+            ..LibraryFile::default()
+        };
+        assert!(
+            validate_library_file(&file)
+                .unwrap_err()
+                .to_string()
+                .contains("format")
+        );
+        let mut file = LibraryFile::default();
+        file.next_template_id = 2;
+        file.custom_templates.insert(
+            TemplateId::new("user:1"),
+            NodeTemplate {
+                id: TemplateId::new("user:1"),
+                name: "x".into(),
+                description: String::new(),
+                blueprint: NodeBlueprint::new(NodeKind::TextOutput),
+            },
+        );
+        file.favorite_template_ids = vec![TemplateId::new("user:1"), TemplateId::new("user:1")];
+        assert!(
+            validate_library_file(&file)
+                .unwrap_err()
+                .to_string()
+                .contains("favorite")
+        );
+        let mut file = LibraryFile::default();
+        file.custom_templates.insert(
+            TemplateId::new("user:2"),
+            NodeTemplate {
+                id: TemplateId::new("user:2"),
+                name: "x".into(),
+                description: String::new(),
+                blueprint: NodeBlueprint::new(NodeKind::TextOutput),
+            },
+        );
+        assert!(
+            validate_library_file(&file)
+                .unwrap_err()
+                .to_string()
+                .contains("next_template_id")
+        );
+    }
+
+    #[test]
+    fn unknown_favorite_ids_are_ignored() {
+        let mut file = LibraryFile::default();
+        file.favorite_template_ids
+            .push(TemplateId::new("builtin:removed"));
+        validate_library_file(&file).expect("valid");
+        let catalog = TemplateCatalog::new(file);
+        assert!(
+            catalog
+                .favorites()
+                .iter()
+                .all(|template| template.id.as_str() != "builtin:removed")
+        );
+    }
+}
