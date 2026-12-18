@@ -11,6 +11,7 @@ pub mod policy;
 pub mod review;
 pub mod run;
 pub mod sdk;
+pub mod stage;
 pub mod store;
 pub mod task;
 pub mod tool;

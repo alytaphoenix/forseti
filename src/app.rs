@@ -12,9 +12,9 @@ use crate::{
     files,
     library::{self, LibraryFile, TemplateCatalog, TemplateId},
     model::{
-        AgentMode, Edge, GroupFlow, GroupId, LogicOperation, NodeId, NodeKind, Point, PortId,
-        Predicate, ReviewMode, ReviewRequirements, RunId, StartPolicy, TaskId, Value, Viewport,
-        Workflow,
+        AgentMode, Edge, FilePredicate, GithubPrAction, GroupFlow, GroupId, HttpMethod,
+        HumanGateParameter, JiraAction, LogicOperation, NodeId, NodeKind, Point, PortId, Predicate,
+        ReviewMode, ReviewRequirements, RunId, StartPolicy, TaskId, Value, Viewport, Workflow,
     },
     review::{ReviewAnchor, ReviewId, ReviewRecord},
     run::{NodeFailure, NodeOutput, PendingHuman, RunStatus, RunStep, Runner},
@@ -110,6 +110,8 @@ pub enum PathField {
     Media,
     ScopeRoot,
     Workflow,
+    StagePath,
+    StageWorkingDirectory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +126,7 @@ pub enum BrowseKind {
     Media,
     ScopeFile,
     ScopeDirectory,
+    StageFile,
     WorkingDirectory,
     Workflow,
 }
@@ -157,6 +160,79 @@ impl PredicateKind {
             Predicate::IsTrue => Self::IsTrue,
         }
     }
+}
+
+/// Inspector-editable field of a pipeline stage; each variant only applies to
+/// the stage kinds that own it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageField {
+    Program,
+    WorkingDirectory,
+    Timeout,
+    Path,
+    MaxBytes,
+    Url,
+    Body,
+    Pointer,
+    EnvName,
+    PredicatePattern,
+    GhPath,
+    Repo,
+    Reference,
+    Title,
+    Base,
+    Head,
+    Project,
+    IssueKey,
+    IssueType,
+    Summary,
+    Description,
+    Email,
+    TokenEnv,
+    BaseUrl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePredicateKind {
+    Exists,
+    NotExists,
+    Contains,
+    Matches,
+    IsEmpty,
+}
+
+impl FilePredicateKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Exists => "Exists",
+            Self::NotExists => "Not Exists",
+            Self::Contains => "Contains",
+            Self::Matches => "Matches",
+            Self::IsEmpty => "Is Empty",
+        }
+    }
+
+    pub fn from_predicate(predicate: &FilePredicate) -> Self {
+        match predicate {
+            FilePredicate::Exists => Self::Exists,
+            FilePredicate::NotExists => Self::NotExists,
+            FilePredicate::Contains(_) => Self::Contains,
+            FilePredicate::Matches(_) => Self::Matches,
+            FilePredicate::IsEmpty => Self::IsEmpty,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpHeaderField {
+    Name,
+    Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateParameterField {
+    Name,
+    Prompt,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +282,26 @@ pub enum Message {
     SetPredicateKind(NodeId, PredicateKind),
     SetConditionalPattern(NodeId, String),
     SetGateInstructions(NodeId, String),
+    AddGateParameter(NodeId),
+    RemoveGateParameter(NodeId, usize),
+    SetGateParameter(NodeId, usize, GateParameterField, String),
+    SetGateParameterRequired(NodeId, usize, bool),
+    SetHumanAnswer(NodeId, String, String),
+    SetStageField(NodeId, StageField, String),
+    SetHttpMethod(NodeId, HttpMethod),
+    SetFilePredicateKind(NodeId, FilePredicateKind),
+    AddCodeArg(NodeId),
+    RemoveCodeArg(NodeId, usize),
+    SetCodeArg(NodeId, usize, String),
+    AddAgentSkill(NodeId),
+    RemoveAgentSkill(NodeId, usize),
+    SetAgentSkill(NodeId, usize, String),
+    AddHttpHeader(NodeId),
+    RemoveHttpHeader(NodeId, usize),
+    SetHttpHeader(NodeId, usize, HttpHeaderField, String),
+    SetGithubPrAction(NodeId, GithubPrAction),
+    SetGithubPrDraft(NodeId, bool),
+    SetJiraAction(NodeId, JiraAction),
     SetCodeLanguage(NodeId, String),
     SetLogicOperation(NodeId, LogicOperation),
     OpenLibrary,
@@ -317,6 +413,7 @@ pub struct Forseti {
     pub database_path: PathBuf,
     pub run_status: AppRunStatus,
     pub pending_human: Option<PendingHuman>,
+    pub human_answers: BTreeMap<NodeId, BTreeMap<String, String>>,
     pub run_handle: Option<iced::task::Handle>,
     pub run_generation: u64,
     pub errors: Vec<String>,
@@ -379,8 +476,7 @@ impl Forseti {
             .selected_run
             .and_then(|id| self.runtime_runs.iter().find(|record| record.id == id))
             .filter(|run| {
-                run.lifecycle == crate::store::RunLifecycle::Active
-                    && run.external_runner.is_some()
+                run.lifecycle == crate::store::RunLifecycle::Active && run.external_runner.is_some()
             })
         {
             if let Some(pending) = run
@@ -474,6 +570,7 @@ impl Forseti {
         self.runner = None;
         self.services = None;
         self.pending_human = None;
+        self.human_answers.clear();
         self.run_handle = None;
         self.run_status = AppRunStatus::Idle;
         self.selected_run = None;
@@ -569,6 +666,28 @@ impl Forseti {
                     .insert((id, "max_file_bytes".into()), max_file_bytes.to_string());
                 self.inspector_drafts
                     .insert((id, "max_total_bytes".into()), max_total_bytes.to_string());
+            }
+            NodeKind::CodeStage(stage) => {
+                self.inspector_drafts
+                    .insert((id, "timeout".into()), stage.timeout_secs.to_string());
+            }
+            NodeKind::HttpRequest(request) => {
+                self.inspector_drafts
+                    .insert((id, "timeout".into()), request.timeout_secs.to_string());
+            }
+            NodeKind::GithubPr(pull_request) => {
+                self.inspector_drafts.insert(
+                    (id, "timeout".into()),
+                    pull_request.timeout_secs.to_string(),
+                );
+            }
+            NodeKind::JiraIssue(issue) => {
+                self.inspector_drafts
+                    .insert((id, "timeout".into()), issue.timeout_secs.to_string());
+            }
+            NodeKind::FileRead { max_bytes, .. } | NodeKind::FileCheck { max_bytes, .. } => {
+                self.inspector_drafts
+                    .insert((id, "max_bytes".into()), max_bytes.to_string());
             }
             _ => {}
         }
@@ -1242,6 +1361,7 @@ pub fn boot() -> (Forseti, Task<Message>) {
         database_path,
         run_status: AppRunStatus::Idle,
         pending_human: None,
+        human_answers: BTreeMap::new(),
         run_handle: None,
         run_generation: 0,
         errors: store_error.into_iter().collect(),
@@ -1287,6 +1407,32 @@ pub fn boot() -> (Forseti, Task<Message>) {
     };
     app.replace_workflow(Workflow::default(), None);
     (app, Task::none())
+}
+
+fn stage_timeout_mut(kind: &mut NodeKind) -> Option<&mut u64> {
+    match kind {
+        NodeKind::CodeStage(stage) => Some(&mut stage.timeout_secs),
+        NodeKind::HttpRequest(request) => Some(&mut request.timeout_secs),
+        NodeKind::GithubPr(pull_request) => Some(&mut pull_request.timeout_secs),
+        NodeKind::JiraIssue(issue) => Some(&mut issue.timeout_secs),
+        _ => None,
+    }
+}
+
+fn stage_max_bytes_mut(kind: &mut NodeKind) -> Option<&mut u64> {
+    match kind {
+        NodeKind::FileRead { max_bytes, .. } => Some(max_bytes),
+        NodeKind::FileCheck { max_bytes, .. } => Some(max_bytes),
+        _ => None,
+    }
+}
+
+fn stage_working_dir_mut(kind: &mut NodeKind) -> Option<&mut Option<PathBuf>> {
+    match kind {
+        NodeKind::CodeStage(stage) => Some(&mut stage.working_dir),
+        NodeKind::GithubPr(pull_request) => Some(&mut pull_request.working_dir),
+        _ => None,
+    }
 }
 
 pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
@@ -1578,6 +1724,20 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                             definition.path = PathBuf::from(value);
                             app.mark_dirty();
                         }
+                        (NodeKind::FileRead { path, .. }, PathField::StagePath)
+                        | (NodeKind::FileCheck { path, .. }, PathField::StagePath)
+                        | (NodeKind::FileWrite { path }, PathField::StagePath) => {
+                            *path = PathBuf::from(value);
+                            app.mark_dirty();
+                        }
+                        (NodeKind::CodeStage(stage), PathField::StageWorkingDirectory) => {
+                            stage.working_dir = Some(PathBuf::from(value));
+                            app.mark_dirty();
+                        }
+                        (NodeKind::GithubPr(pull_request), PathField::StageWorkingDirectory) => {
+                            pull_request.working_dir = Some(PathBuf::from(value));
+                            app.mark_dirty();
+                        }
                         _ => {}
                     }
                 }
@@ -1598,6 +1758,17 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                             ) => *slot = path,
                             (NodeKind::Tool(tool), BrowseKind::WorkingDirectory) => {
                                 tool.working_dir = Some(path)
+                            }
+                            (NodeKind::CodeStage(stage), BrowseKind::WorkingDirectory) => {
+                                stage.working_dir = Some(path)
+                            }
+                            (NodeKind::GithubPr(pull_request), BrowseKind::WorkingDirectory) => {
+                                pull_request.working_dir = Some(path)
+                            }
+                            (NodeKind::FileRead { path: slot, .. }, BrowseKind::StageFile)
+                            | (NodeKind::FileCheck { path: slot, .. }, BrowseKind::StageFile)
+                            | (NodeKind::FileWrite { path: slot }, BrowseKind::StageFile) => {
+                                *slot = path
                             }
                             (NodeKind::WorkflowTool(definition), BrowseKind::Workflow) => {
                                 definition.path = path
@@ -1826,10 +1997,356 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
         }
         Message::SetGateInstructions(id, value) => {
             if !app.run_active() {
-                if let Some(NodeKind::HumanGate { instructions }) =
+                if let Some(NodeKind::HumanGate { instructions, .. }) =
                     app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
                 {
                     *instructions = value;
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::AddGateParameter(id) => {
+            if !app.run_active() {
+                if let Some(NodeKind::HumanGate { parameters, .. }) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    parameters.push(HumanGateParameter {
+                        name: String::new(),
+                        prompt: String::new(),
+                        required: true,
+                    });
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::RemoveGateParameter(id, index) => {
+            if !app.run_active() {
+                if let Some(NodeKind::HumanGate { parameters, .. }) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    if index < parameters.len() {
+                        parameters.remove(index);
+                        app.mark_dirty();
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::SetGateParameter(id, index, field, value) => {
+            if !app.run_active() {
+                if let Some(NodeKind::HumanGate { parameters, .. }) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    if let Some(parameter) = parameters.get_mut(index) {
+                        match field {
+                            GateParameterField::Name => parameter.name = value,
+                            GateParameterField::Prompt => parameter.prompt = value,
+                        }
+                        app.mark_dirty();
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::SetGateParameterRequired(id, index, required) => {
+            if !app.run_active() {
+                if let Some(NodeKind::HumanGate { parameters, .. }) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    if let Some(parameter) = parameters.get_mut(index) {
+                        parameter.required = required;
+                        app.mark_dirty();
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::SetHumanAnswer(id, name, value) => {
+            app.human_answers.entry(id).or_default().insert(name, value);
+            Task::none()
+        }
+        Message::SetStageField(id, field, value) => {
+            if app.run_active() {
+                return Task::none();
+            }
+            let Some(kind) = app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind) else {
+                return Task::none();
+            };
+            if field == StageField::WorkingDirectory {
+                let directory = value.trim().to_owned();
+                let Some(slot) = stage_working_dir_mut(kind) else {
+                    return Task::none();
+                };
+                *slot = (!directory.is_empty()).then(|| PathBuf::from(directory));
+                app.mark_dirty();
+                return Task::none();
+            }
+            if field == StageField::Timeout {
+                let Some(slot) = stage_timeout_mut(kind) else {
+                    return Task::none();
+                };
+                app.inspector_drafts
+                    .insert((id, "timeout".into()), value.clone());
+                match value.trim().parse::<u64>() {
+                    Ok(seconds) if (1..=300).contains(&seconds) => {
+                        *slot = seconds;
+                        app.clear_draft_error(id, "timeout");
+                        app.mark_dirty();
+                    }
+                    _ => app.set_draft_error(
+                        id,
+                        "timeout",
+                        "timeout must be between 1 and 300 seconds",
+                    ),
+                }
+                return Task::none();
+            }
+            if field == StageField::MaxBytes {
+                let Some(slot) = stage_max_bytes_mut(kind) else {
+                    return Task::none();
+                };
+                app.inspector_drafts
+                    .insert((id, "max_bytes".into()), value.clone());
+                match value.trim().parse::<u64>() {
+                    Ok(limit) if limit > 0 => {
+                        *slot = limit;
+                        app.clear_draft_error(id, "max_bytes");
+                        app.mark_dirty();
+                    }
+                    _ => {
+                        app.set_draft_error(id, "max_bytes", "byte limit must be greater than zero")
+                    }
+                }
+                return Task::none();
+            }
+            match (kind, field) {
+                (NodeKind::CodeStage(stage), StageField::Program) => stage.program = value,
+                (NodeKind::FileRead { path, .. }, StageField::Path)
+                | (NodeKind::FileCheck { path, .. }, StageField::Path)
+                | (NodeKind::FileWrite { path }, StageField::Path) => {
+                    *path = PathBuf::from(value);
+                    app.mark_dirty();
+                    return Task::none();
+                }
+                (NodeKind::HttpRequest(request), StageField::Url) => request.url = value,
+                (NodeKind::HttpRequest(request), StageField::Body) => request.body = value,
+                (NodeKind::GithubPr(pull_request), StageField::Body) => pull_request.body = value,
+                (NodeKind::JsonExtract { pointer }, StageField::Pointer) => *pointer = value,
+                (NodeKind::Env { name }, StageField::EnvName) => *name = value,
+                (NodeKind::FileCheck { predicate, .. }, StageField::PredicatePattern) => {
+                    match predicate {
+                        FilePredicate::Contains(pattern) | FilePredicate::Matches(pattern) => {
+                            *pattern = value
+                        }
+                        _ => return Task::none(),
+                    }
+                    app.mark_dirty();
+                    return Task::none();
+                }
+                (NodeKind::GithubPr(pull_request), StageField::GhPath) => {
+                    pull_request.gh_path = value
+                }
+                (NodeKind::GithubPr(pull_request), StageField::Repo) => pull_request.repo = value,
+                (NodeKind::GithubPr(pull_request), StageField::Reference) => {
+                    pull_request.reference = value
+                }
+                (NodeKind::GithubPr(pull_request), StageField::Title) => pull_request.title = value,
+                (NodeKind::GithubPr(pull_request), StageField::Base) => pull_request.base = value,
+                (NodeKind::GithubPr(pull_request), StageField::Head) => pull_request.head = value,
+                (NodeKind::JiraIssue(issue), StageField::Project) => issue.project = value,
+                (NodeKind::JiraIssue(issue), StageField::IssueKey) => issue.issue_key = value,
+                (NodeKind::JiraIssue(issue), StageField::IssueType) => issue.issue_type = value,
+                (NodeKind::JiraIssue(issue), StageField::Summary) => issue.summary = value,
+                (NodeKind::JiraIssue(issue), StageField::Description) => issue.description = value,
+                (NodeKind::JiraIssue(issue), StageField::Email) => issue.email = value,
+                (NodeKind::JiraIssue(issue), StageField::TokenEnv) => issue.token_env = value,
+                (NodeKind::JiraIssue(issue), StageField::BaseUrl) => issue.base_url = value,
+                _ => return Task::none(),
+            }
+            app.mark_dirty();
+            Task::none()
+        }
+        Message::SetHttpMethod(id, method) => {
+            if !app.run_active() {
+                if let Some(NodeKind::HttpRequest(request)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    request.method = method;
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetFilePredicateKind(id, kind) => {
+            if !app.run_active() {
+                if let Some(NodeKind::FileCheck { predicate, .. }) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    let existing = match predicate {
+                        FilePredicate::Contains(value) | FilePredicate::Matches(value) => {
+                            value.clone()
+                        }
+                        _ => String::new(),
+                    };
+                    *predicate = match kind {
+                        FilePredicateKind::Exists => FilePredicate::Exists,
+                        FilePredicateKind::NotExists => FilePredicate::NotExists,
+                        FilePredicateKind::Contains => FilePredicate::Contains(existing),
+                        FilePredicateKind::Matches => FilePredicate::Matches(existing),
+                        FilePredicateKind::IsEmpty => FilePredicate::IsEmpty,
+                    };
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::AddCodeArg(id) => {
+            if !app.run_active() {
+                if let Some(NodeKind::CodeStage(stage)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    stage.args.push(String::new());
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::RemoveCodeArg(id, index) => {
+            if !app.run_active() {
+                if let Some(NodeKind::CodeStage(stage)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    if index < stage.args.len() {
+                        stage.args.remove(index);
+                        app.mark_dirty();
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::SetCodeArg(id, index, value) => {
+            if !app.run_active() {
+                if let Some(NodeKind::CodeStage(stage)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    if let Some(arg) = stage.args.get_mut(index) {
+                        *arg = value;
+                        app.mark_dirty();
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::AddAgentSkill(id) => {
+            if !app.run_active() {
+                if let Some(NodeKind::Agent(agent)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    agent.skills.push(PathBuf::new());
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::RemoveAgentSkill(id, index) => {
+            if !app.run_active() {
+                if let Some(NodeKind::Agent(agent)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    if index < agent.skills.len() {
+                        agent.skills.remove(index);
+                        app.mark_dirty();
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::SetAgentSkill(id, index, value) => {
+            if !app.run_active() {
+                if let Some(NodeKind::Agent(agent)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    if let Some(skill) = agent.skills.get_mut(index) {
+                        *skill = PathBuf::from(value);
+                        app.mark_dirty();
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::AddHttpHeader(id) => {
+            if !app.run_active() {
+                if let Some(NodeKind::HttpRequest(request)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    request.headers.push(crate::model::HttpHeader {
+                        name: String::new(),
+                        value: String::new(),
+                    });
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::RemoveHttpHeader(id, index) => {
+            if !app.run_active() {
+                if let Some(NodeKind::HttpRequest(request)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    if index < request.headers.len() {
+                        request.headers.remove(index);
+                        app.mark_dirty();
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::SetHttpHeader(id, index, field, value) => {
+            if !app.run_active() {
+                if let Some(NodeKind::HttpRequest(request)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    if let Some(header) = request.headers.get_mut(index) {
+                        match field {
+                            HttpHeaderField::Name => header.name = value,
+                            HttpHeaderField::Value => header.value = value,
+                        }
+                        app.mark_dirty();
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::SetGithubPrAction(id, action) => {
+            if !app.run_active() {
+                if let Some(NodeKind::GithubPr(pull_request)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    pull_request.action = action;
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetGithubPrDraft(id, draft) => {
+            if !app.run_active() {
+                if let Some(NodeKind::GithubPr(pull_request)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    pull_request.draft = draft;
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetJiraAction(id, action) => {
+            if !app.run_active() {
+                if let Some(NodeKind::JiraIssue(issue)) =
+                    app.workflow.nodes.get_mut(&id).map(|node| &mut node.kind)
+                {
+                    issue.action = action;
                     app.mark_dirty();
                 }
             }
@@ -2044,32 +2561,58 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
             app.advance_run()
         }
         Message::HumanDecision(approved) => {
+            let Some(pending) = app
+                .visible_pending_human()
+                .map(|(_, pending)| pending.clone())
+            else {
+                return Task::none();
+            };
+            let answers = app
+                .human_answers
+                .get(&pending.node_id)
+                .cloned()
+                .unwrap_or_default();
+            if approved {
+                if let Some(missing) = pending.parameters.iter().find(|parameter| {
+                    parameter.required
+                        && answers
+                            .get(&parameter.name)
+                            .is_none_or(|value| value.trim().is_empty())
+                }) {
+                    app.push_error(format!(
+                        "human gate requires an answer for {}",
+                        missing.name
+                    ));
+                    return Task::none();
+                }
+            }
             if let (Some((run_id, node_id)), Some(store)) = (
                 app.durable_pending_human()
                     .map(|(run_id, pending)| (run_id, pending.node_id)),
                 app.store.clone(),
-            )
-            {
+            ) {
                 let dispatcher: Arc<dyn crate::dispatch::ToolDispatcher> =
                     Arc::new(Broker::new(store.clone()));
                 return Task::perform(
                     async move {
                         let services = RunServices { run_id, dispatcher };
                         let runtime = crate::external::ExternalRuntime::new(store, services);
-                        let _ = runtime.resolve_human(run_id, node_id, approved).await;
+                        let _ = runtime
+                            .resolve_human(run_id, node_id, approved, answers)
+                            .await;
                         Message::RuntimeTick
                     },
                     |message| message,
                 );
             }
-            let Some(pending) = app.pending_human.take() else {
+            let Some(local_pending) = app.pending_human.take() else {
                 return Task::none();
             };
-            let resolved = app
-                .runner
-                .as_mut()
-                .is_some_and(|runner| runner.resolve_human(pending.node_id, approved));
+            let resolved = app.runner.as_mut().is_some_and(|runner| {
+                runner.resolve_human(local_pending.node_id, approved, answers)
+            });
             if resolved {
+                app.human_answers.remove(&local_pending.node_id);
                 app.run_status = AppRunStatus::Running;
                 app.bump_canvas();
                 app.sync_outputs();
@@ -2681,11 +3224,15 @@ fn pick_node_path(id: NodeId, kind: BrowseKind) -> Task<Message> {
                         .pick_file()
                         .await
                 }
-                BrowseKind::Media | BrowseKind::ScopeFile => dialog.pick_file().await,
-                BrowseKind::Workflow => dialog
-                    .add_filter("Forseti workflow", &["json"])
-                    .pick_file()
-                    .await,
+                BrowseKind::Media | BrowseKind::ScopeFile | BrowseKind::StageFile => {
+                    dialog.pick_file().await
+                }
+                BrowseKind::Workflow => {
+                    dialog
+                        .add_filter("Forseti workflow", &["json"])
+                        .pick_file()
+                        .await
+                }
                 BrowseKind::ScopeDirectory | BrowseKind::WorkingDirectory => {
                     dialog.pick_folder().await
                 }
@@ -2816,7 +3363,66 @@ mod tests {
             },
             NodeKind::HumanGate {
                 instructions: "check".into(),
+                parameters: vec![crate::model::HumanGateParameter {
+                    name: "risk".into(),
+                    prompt: "Risk level".into(),
+                    required: true,
+                }],
             },
+            NodeKind::CodeStage(crate::model::CodeStageDefinition {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "cat".into()],
+                working_dir: Some(PathBuf::from("/bin")),
+                timeout_secs: 12,
+            }),
+            NodeKind::FileRead {
+                path: PathBuf::from("notes/todo.txt"),
+                max_bytes: 4_096,
+            },
+            NodeKind::FileCheck {
+                path: PathBuf::from("notes/todo.txt"),
+                max_bytes: 4_096,
+                predicate: crate::model::FilePredicate::Matches("^done".into()),
+            },
+            NodeKind::HttpRequest(crate::model::HttpRequestDefinition {
+                url: "https://example.test/hooks/forseti".into(),
+                method: crate::model::HttpMethod::Post,
+                headers: vec![crate::model::HttpHeader {
+                    name: "X-Forseti".into(),
+                    value: "1".into(),
+                }],
+                body: "{\"run\":true}".into(),
+                timeout_secs: 45,
+            }),
+            NodeKind::JsonExtract {
+                pointer: "/a/b/0".into(),
+            },
+            NodeKind::FileWrite {
+                path: PathBuf::from("out/report.txt"),
+            },
+            NodeKind::Env {
+                name: "PATH".into(),
+            },
+            NodeKind::GithubPr(crate::model::GithubPrDefinition {
+                action: crate::model::GithubPrAction::Comment,
+                gh_path: "/usr/local/bin/gh".into(),
+                repo: "owner/repo".into(),
+                reference: "17".into(),
+                body: "comment body".into(),
+                working_dir: Some(PathBuf::from("/tmp")),
+                timeout_secs: 60,
+                ..crate::model::GithubPrDefinition::default()
+            }),
+            NodeKind::JiraIssue(crate::model::JiraIssueDefinition {
+                action: crate::model::JiraAction::Comment,
+                base_url: "https://forseti.atlassian.net".into(),
+                email: "ops@example.test".into(),
+                token_env: "JIRA_TOKEN".into(),
+                issue_key: "PROJ-1".into(),
+                description: "comment body".into(),
+                timeout_secs: 15,
+                ..crate::model::JiraIssueDefinition::default()
+            }),
             NodeKind::TextOutput,
             NodeKind::CodeOutput {
                 language: "rust".into(),
@@ -2839,6 +3445,11 @@ mod tests {
                 value: std::sync::Arc::new(Value::Text("value".into())),
                 source_title: "Chat".into(),
             }],
+            parameters: vec![crate::model::HumanGateParameter {
+                name: "risk".into(),
+                prompt: "Risk level".into(),
+                required: true,
+            }],
         });
         app.run_status = AppRunStatus::Waiting;
         let _ = ui::view(&app);
@@ -2860,6 +3471,7 @@ mod tests {
             node_id: NodeId(99),
             title: "Image gate".into(),
             instructions: "inspect".into(),
+            parameters: Vec::new(),
             values: vec![crate::run::ReceivedValue {
                 value: std::sync::Arc::new(Value::Image(crate::model::ImageValue {
                     path: root.path().join("preview.png"),
@@ -3024,14 +3636,13 @@ mod tests {
         let gate = child.add_node(
             NodeKind::HumanGate {
                 instructions: "release the result".into(),
+                parameters: Vec::new(),
             },
             Point { x: 160.0, y: 0.0 },
             None,
         );
         let output = child.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
-        child
-            .connect(input, PortId::Out, gate, PortId::In)
-            .unwrap();
+        child.connect(input, PortId::Out, gate, PortId::In).unwrap();
         child
             .connect(gate, PortId::Approved, output, PortId::In)
             .unwrap();
@@ -3090,5 +3701,196 @@ mod tests {
         assert_eq!(pending_run, child_id);
         assert_eq!(pending.node_id, gate);
         let _ = ui::view(&app);
+    }
+
+    #[test]
+    fn stage_inspector_edits_reach_the_model() {
+        let mut workflow = Workflow::default();
+        let code = workflow.add_node(
+            NodeKind::CodeStage(crate::model::CodeStageDefinition::default()),
+            Point::default(),
+            None,
+        );
+        let read = workflow.add_node(
+            NodeKind::FileRead {
+                path: PathBuf::new(),
+                max_bytes: crate::model::DEFAULT_STAGE_MAX_BYTES,
+            },
+            Point { x: 0.0, y: 100.0 },
+            None,
+        );
+        let check = workflow.add_node(
+            NodeKind::FileCheck {
+                path: PathBuf::new(),
+                max_bytes: 1_024,
+                predicate: crate::model::FilePredicate::Exists,
+            },
+            Point { x: 0.0, y: 200.0 },
+            None,
+        );
+        let request = workflow.add_node(
+            NodeKind::HttpRequest(crate::model::HttpRequestDefinition::default()),
+            Point { x: 0.0, y: 300.0 },
+            None,
+        );
+        let pull_request = workflow.add_node(
+            NodeKind::GithubPr(crate::model::GithubPrDefinition::default()),
+            Point { x: 0.0, y: 400.0 },
+            None,
+        );
+        let issue = workflow.add_node(
+            NodeKind::JiraIssue(crate::model::JiraIssueDefinition::default()),
+            Point { x: 0.0, y: 500.0 },
+            None,
+        );
+        let agent = workflow.add_node(
+            NodeKind::Agent(crate::model::AgentDefinition::default()),
+            Point { x: 0.0, y: 600.0 },
+            None,
+        );
+        let gate = workflow.add_node(
+            NodeKind::HumanGate {
+                instructions: "check".into(),
+                parameters: Vec::new(),
+            },
+            Point { x: 0.0, y: 700.0 },
+            None,
+        );
+        let mut app = app_for_test(workflow);
+        for message in [
+            Message::SetStageField(code, StageField::Program, "/bin/cat".into()),
+            Message::AddCodeArg(code),
+            Message::SetCodeArg(code, 0, "-n".into()),
+            Message::SetStageField(code, StageField::WorkingDirectory, "/tmp".into()),
+            Message::SetStageField(code, StageField::Timeout, "45".into()),
+            Message::SetNodePathString(read, PathField::StagePath, "notes/in.txt".into()),
+            Message::SetStageField(read, StageField::MaxBytes, "4096".into()),
+            Message::SetNodePathString(check, PathField::StagePath, "notes/done.txt".into()),
+            Message::SetFilePredicateKind(check, FilePredicateKind::Matches),
+            Message::SetStageField(check, StageField::PredicatePattern, "^done".into()),
+            Message::SetStageField(request, StageField::Url, "https://example.test/hook".into()),
+            Message::SetHttpMethod(request, HttpMethod::Post),
+            Message::AddHttpHeader(request),
+            Message::SetHttpHeader(request, 0, HttpHeaderField::Name, "X-Forseti".to_owned()),
+            Message::SetHttpHeader(request, 0, HttpHeaderField::Value, "1".into()),
+            Message::SetStageField(request, StageField::Body, "{\"run\":true}".into()),
+            Message::SetGithubPrAction(pull_request, GithubPrAction::Comment),
+            Message::SetStageField(pull_request, StageField::Repo, "owner/repo".into()),
+            Message::SetStageField(pull_request, StageField::Reference, "17".into()),
+            Message::SetGithubPrDraft(pull_request, true),
+            Message::SetJiraAction(issue, JiraAction::Get),
+            Message::SetStageField(
+                issue,
+                StageField::BaseUrl,
+                "https://jira.example.test".into(),
+            ),
+            Message::SetStageField(issue, StageField::IssueKey, "PROJ-1".into()),
+            Message::SetStageField(issue, StageField::TokenEnv, "JIRA_TOKEN".into()),
+            Message::AddAgentSkill(agent),
+            Message::SetAgentSkill(agent, 0, "skills/alpha.md".into()),
+            Message::AddGateParameter(gate),
+            Message::SetGateParameter(gate, 0, GateParameterField::Name, "risk".into()),
+            Message::SetGateParameter(gate, 0, GateParameterField::Prompt, "Risk level".into()),
+            Message::SetGateParameterRequired(gate, 0, false),
+        ] {
+            let _ = update(&mut app, message);
+        }
+        let _ = update(
+            &mut app,
+            Message::SetStageField(code, StageField::Timeout, "0".into()),
+        );
+
+        let NodeKind::CodeStage(stage) = &app.workflow.nodes[&code].kind else {
+            panic!("expected the code stage to survive");
+        };
+        assert_eq!(stage.program, "/bin/cat");
+        assert_eq!(stage.args, ["-n"]);
+        assert_eq!(stage.working_dir, Some(PathBuf::from("/tmp")));
+        assert_eq!(
+            stage.timeout_secs, 45,
+            "an out of range timeout keeps the value"
+        );
+        assert_eq!(
+            app.field_errors
+                .get(&(code, "timeout".to_owned()))
+                .map(String::as_str),
+            Some("timeout must be between 1 and 300 seconds")
+        );
+
+        let NodeKind::FileRead { path, max_bytes } = &app.workflow.nodes[&read].kind else {
+            panic!("expected the file read stage");
+        };
+        assert_eq!(path, &PathBuf::from("notes/in.txt"));
+        assert_eq!(*max_bytes, 4_096);
+
+        let NodeKind::FileCheck {
+            path, predicate, ..
+        } = &app.workflow.nodes[&check].kind
+        else {
+            panic!("expected the file check stage");
+        };
+        assert_eq!(path, &PathBuf::from("notes/done.txt"));
+        assert_eq!(
+            predicate,
+            &crate::model::FilePredicate::Matches("^done".into())
+        );
+
+        let NodeKind::HttpRequest(http) = &app.workflow.nodes[&request].kind else {
+            panic!("expected the http stage");
+        };
+        assert_eq!(http.url, "https://example.test/hook");
+        assert_eq!(http.method, HttpMethod::Post);
+        assert_eq!(http.body, "{\"run\":true}");
+        assert_eq!(
+            http.headers
+                .iter()
+                .map(|header| (header.name.as_str(), header.value.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("X-Forseti", "1")]
+        );
+
+        let NodeKind::GithubPr(pull) = &app.workflow.nodes[&pull_request].kind else {
+            panic!("expected the github stage");
+        };
+        assert_eq!(pull.action, GithubPrAction::Comment);
+        assert_eq!(pull.repo, "owner/repo");
+        assert_eq!(pull.reference, "17");
+        assert!(pull.draft);
+
+        let NodeKind::JiraIssue(jira) = &app.workflow.nodes[&issue].kind else {
+            panic!("expected the jira stage");
+        };
+        assert_eq!(jira.action, JiraAction::Get);
+        assert_eq!(jira.base_url, "https://jira.example.test");
+        assert_eq!(jira.issue_key, "PROJ-1");
+        assert_eq!(jira.token_env, "JIRA_TOKEN");
+
+        let NodeKind::Agent(definition) = &app.workflow.nodes[&agent].kind else {
+            panic!("expected the agent node");
+        };
+        assert_eq!(definition.skills, [PathBuf::from("skills/alpha.md")]);
+
+        let NodeKind::HumanGate { parameters, .. } = &app.workflow.nodes[&gate].kind else {
+            panic!("expected the human gate");
+        };
+        assert_eq!(
+            parameters,
+            &[crate::model::HumanGateParameter {
+                name: "risk".into(),
+                prompt: "Risk level".into(),
+                required: false,
+            }]
+        );
+
+        for id in [code, read, check, request, pull_request, issue, agent, gate] {
+            let _ = update(&mut app, Message::CanvasSelectNode(id));
+            let _ = ui::view(&app);
+        }
+
+        let _ = update(
+            &mut app,
+            Message::SetHumanAnswer(gate, "risk".into(), "high".into()),
+        );
+        assert_eq!(app.human_answers[&gate]["risk"], "high");
     }
 }

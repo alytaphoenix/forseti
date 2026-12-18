@@ -116,22 +116,62 @@ pub async fn execute_command(
             );
         }
     };
-    let mut command = Command::new(&tool.program);
+    match run_process(
+        &tool.program,
+        &tool.args,
+        tool.working_dir.as_deref().unwrap_or(run_working_dir),
+        tool.timeout_secs,
+        stdin_data,
+    )
+    .await
+    {
+        Ok(output) if output.status.success() => CommandResult {
+            content: String::from_utf8_lossy(&output.stdout).into_owned(),
+            is_error: false,
+            duration: started.elapsed(),
+        },
+        Ok(output) => error_result(
+            started,
+            format!(
+                "{}; bounded stderr: {}",
+                exit_description(&output.status),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        ),
+        Err(message) => error_result(started, message),
+    }
+}
+
+/// Captured bytes of a bounded child process, including its exit status so
+/// callers can distinguish failure from a successful run with output.
+pub struct ProcessOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: std::process::ExitStatus,
+}
+
+/// Run `program` with `args`, feeding `stdin` and capturing both streams up to
+/// `OUTPUT_CAP_BYTES` each. A non-zero exit is reported through
+/// `ProcessOutput::status`; only spawn, wait, timeout, and overflow conditions
+/// return `Err`.
+pub async fn run_process(
+    program: &str,
+    args: &[String],
+    working_dir: &Path,
+    timeout_secs: u64,
+    stdin_data: Vec<u8>,
+) -> Result<ProcessOutput, String> {
+    let mut command = Command::new(program);
     command
-        .args(&tool.args)
-        .current_dir(tool.working_dir.as_deref().unwrap_or(run_working_dir))
+        .args(args)
+        .current_dir(working_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => {
-            return error_result(
-                started,
-                format!("could not start {}: {error}", tool.program),
-            );
-        }
+        Err(error) => return Err(format!("could not start {program}: {error}")),
     };
 
     let pid = child.id();
@@ -161,7 +201,7 @@ pub async fn execute_command(
     drop(output_tx);
 
     let mut child_wait = std::pin::pin!(child.wait());
-    let mut timeout = std::pin::pin!(tokio::time::sleep(Duration::from_secs(tool.timeout_secs)));
+    let mut timeout = std::pin::pin!(tokio::time::sleep(Duration::from_secs(timeout_secs)));
     let mut status = None;
     let mut timed_out = false;
     let mut overflow_detected = false;
@@ -211,47 +251,37 @@ pub async fn execute_command(
     let stderr_bytes = stderr_result.map(|output| output.data).unwrap_or_default();
 
     if timed_out {
-        return error_result(
-            started,
-            format!(
-                "command timed out after {} seconds; bounded stderr: {}",
-                tool.timeout_secs,
-                String::from_utf8_lossy(&stderr_bytes)
-            ),
-        );
+        return Err(format!(
+            "command timed out after {timeout_secs} seconds; bounded stderr: {}",
+            String::from_utf8_lossy(&stderr_bytes)
+        ));
     }
     if overflow_detected {
-        return error_result(
-            started,
-            format!(
-                "command output exceeded {OUTPUT_CAP_BYTES} bytes per stream; stdout: {}",
-                String::from_utf8_lossy(&stdout_bytes)
-            ),
-        );
+        return Err(format!(
+            "command output exceeded {OUTPUT_CAP_BYTES} bytes per stream; stdout: {}",
+            String::from_utf8_lossy(&stdout_bytes)
+        ));
     }
     match status {
-        Some(Ok(status)) if status.success() => CommandResult {
-            content: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            is_error: false,
-            duration: started.elapsed(),
-        },
-        Some(Ok(status)) => error_result(
-            started,
-            format!(
-                "command exited with {}; bounded stderr: {}",
-                status
-                    .code()
-                    .map(|code| code.to_string())
-                    .unwrap_or_else(|| "signal".into()),
-                String::from_utf8_lossy(&stderr_bytes)
-            ),
-        ),
-        Some(Err(error)) => error_result(started, format!("could not wait for command: {error}")),
-        None => error_result(
-            started,
-            "command execution ended without an exit status".into(),
-        ),
+        Some(Ok(status)) => Ok(ProcessOutput {
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+            status,
+        }),
+        Some(Err(error)) => Err(format!("could not wait for command: {error}")),
+        None => Err("command execution ended without an exit status".to_owned()),
     }
+}
+
+/// `command exited with <code|signal>` for a process that ended unsuccessfully.
+pub fn exit_description(status: &std::process::ExitStatus) -> String {
+    format!(
+        "command exited with {}",
+        status
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "signal".into())
+    )
 }
 
 #[derive(Debug)]

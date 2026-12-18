@@ -31,6 +31,7 @@ pub enum PortId {
     Decision,
     Approved,
     Rejected,
+    Response,
 }
 
 impl PortId {
@@ -261,6 +262,8 @@ pub struct AgentDefinition {
     pub start: StartPolicy,
     #[serde(default)]
     pub reviews: ReviewRequirements,
+    #[serde(default)]
+    pub skills: Vec<PathBuf>,
 }
 
 fn default_agent_id() -> String {
@@ -279,6 +282,7 @@ impl Default for AgentDefinition {
             mode: AgentMode::Embedded,
             start: StartPolicy::Immediate,
             reviews: ReviewRequirements::default(),
+            skills: Vec::new(),
         }
     }
 }
@@ -472,6 +476,203 @@ pub enum Predicate {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CodeStageDefinition {
+    pub program: String,
+    pub args: Vec<String>,
+    pub working_dir: Option<PathBuf>,
+    pub timeout_secs: u64,
+}
+
+impl Default for CodeStageDefinition {
+    fn default() -> Self {
+        Self {
+            program: String::new(),
+            args: Vec::new(),
+            working_dir: None,
+            timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilePredicate {
+    #[default]
+    Exists,
+    NotExists,
+    Contains(String),
+    Matches(String),
+    IsEmpty,
+}
+
+pub const DEFAULT_STAGE_MAX_BYTES: u64 = 1_048_576;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct HttpHeader {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpMethod {
+    #[default]
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl HttpMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct HttpRequestDefinition {
+    pub url: String,
+    pub method: HttpMethod,
+    pub headers: Vec<HttpHeader>,
+    pub body: String,
+    pub timeout_secs: u64,
+}
+
+impl Default for HttpRequestDefinition {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            method: HttpMethod::Get,
+            headers: Vec::new(),
+            body: String::new(),
+            timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct HumanGateParameter {
+    pub name: String,
+    pub prompt: String,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubPrAction {
+    #[default]
+    Create,
+    Comment,
+    View,
+}
+
+impl GithubPrAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Create => "Create",
+            Self::Comment => "Comment",
+            Self::View => "View",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GithubPrDefinition {
+    pub action: GithubPrAction,
+    pub gh_path: String,
+    pub repo: String,
+    pub reference: String,
+    pub title: String,
+    pub base: String,
+    pub head: String,
+    pub draft: bool,
+    pub body: String,
+    pub working_dir: Option<PathBuf>,
+    pub timeout_secs: u64,
+}
+
+impl Default for GithubPrDefinition {
+    fn default() -> Self {
+        Self {
+            action: GithubPrAction::Create,
+            gh_path: "gh".to_owned(),
+            repo: String::new(),
+            reference: String::new(),
+            title: String::new(),
+            base: String::new(),
+            head: String::new(),
+            draft: false,
+            body: String::new(),
+            working_dir: None,
+            timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JiraAction {
+    #[default]
+    Create,
+    Get,
+    Comment,
+}
+
+impl JiraAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Create => "Create",
+            Self::Get => "Get",
+            Self::Comment => "Comment",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct JiraIssueDefinition {
+    pub action: JiraAction,
+    pub base_url: String,
+    pub email: String,
+    pub token_env: String,
+    pub project: String,
+    pub issue_key: String,
+    pub issue_type: String,
+    pub summary: String,
+    pub description: String,
+    pub timeout_secs: u64,
+}
+
+impl Default for JiraIssueDefinition {
+    fn default() -> Self {
+        Self {
+            action: JiraAction::Create,
+            base_url: String::new(),
+            email: String::new(),
+            token_env: "JIRA_API_TOKEN".to_owned(),
+            project: String::new(),
+            issue_key: String::new(),
+            issue_type: "Task".to_owned(),
+            summary: String::new(),
+            description: String::new(),
+            timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "settings")]
 pub enum NodeKind {
     Chat {
@@ -502,7 +703,31 @@ pub enum NodeKind {
     },
     HumanGate {
         instructions: String,
+        #[serde(default)]
+        parameters: Vec<HumanGateParameter>,
     },
+    CodeStage(CodeStageDefinition),
+    FileRead {
+        path: PathBuf,
+        max_bytes: u64,
+    },
+    FileCheck {
+        path: PathBuf,
+        max_bytes: u64,
+        predicate: FilePredicate,
+    },
+    HttpRequest(HttpRequestDefinition),
+    JsonExtract {
+        pointer: String,
+    },
+    FileWrite {
+        path: PathBuf,
+    },
+    Env {
+        name: String,
+    },
+    GithubPr(GithubPrDefinition),
+    JiraIssue(JiraIssueDefinition),
     TextOutput,
     CodeOutput {
         language: String,
@@ -547,6 +772,28 @@ impl NodeKind {
             "conditional-is-true" => Self::Conditional {
                 predicate: Predicate::IsTrue,
             },
+            "code-stage" => Self::CodeStage(CodeStageDefinition::default()),
+            "file-read" => Self::FileRead {
+                path: PathBuf::new(),
+                max_bytes: DEFAULT_STAGE_MAX_BYTES,
+            },
+            "file-check" => Self::FileCheck {
+                path: PathBuf::new(),
+                max_bytes: DEFAULT_STAGE_MAX_BYTES,
+                predicate: FilePredicate::default(),
+            },
+            "http-request" => Self::HttpRequest(HttpRequestDefinition::default()),
+            "json-extract" => Self::JsonExtract {
+                pointer: String::new(),
+            },
+            "file-write" => Self::FileWrite {
+                path: PathBuf::new(),
+            },
+            "env" => Self::Env {
+                name: String::new(),
+            },
+            "github-pr" => Self::GithubPr(GithubPrDefinition::default()),
+            "jira-issue" => Self::JiraIssue(JiraIssueDefinition::default()),
             _ => Self::Chat {
                 text: String::new(),
             },
@@ -561,8 +808,17 @@ impl NodeKind {
             | Self::Media { .. }
             | Self::Tool(_)
             | Self::WorkflowTool(_)
-            | Self::AgentInput => &[],
+            | Self::AgentInput
+            | Self::Env { .. } => &[],
             Self::Agent(_) | Self::AgentGroup(_) => &AGENT_INPUTS,
+            Self::CodeStage(_)
+            | Self::FileRead { .. }
+            | Self::FileCheck { .. }
+            | Self::HttpRequest(_)
+            | Self::JsonExtract { .. }
+            | Self::FileWrite { .. }
+            | Self::GithubPr(_)
+            | Self::JiraIssue(_) => &TEXT_INPUTS,
             Self::Logic { .. } => &LOGIC_INPUTS,
             Self::Conditional { .. } => &ANY_INPUTS,
             Self::HumanGate { .. } => &ANY_INPUTS,
@@ -584,13 +840,20 @@ impl NodeKind {
             Self::Logic { .. } => &BOOLEAN_OUTPUTS,
             Self::Conditional { .. } => &CONDITIONAL_OUTPUTS,
             Self::HumanGate { .. } => &HUMAN_GATE_OUTPUTS,
+            Self::CodeStage(_)
+            | Self::FileCheck { .. }
+            | Self::HttpRequest(_)
+            | Self::GithubPr(_)
+            | Self::JiraIssue(_) => &STAGE_OUTPUTS,
+            Self::FileRead { .. }
+            | Self::JsonExtract { .. }
+            | Self::FileWrite { .. }
+            | Self::Env { .. } => &TEXT_OUTPUTS,
             Self::TextOutput
             | Self::CodeOutput { .. }
             | Self::ImageOutput
             | Self::MediaOutput
-            | Self::AgentOutput => {
-                &[]
-            }
+            | Self::AgentOutput => &[],
         }
     }
 
@@ -604,6 +867,21 @@ impl NodeKind {
 
     pub fn has_data_input(&self) -> bool {
         self.inputs().iter().any(|port| port.id == PortId::In)
+    }
+
+    /// Deterministic stages that can run without any received value, using their
+    /// configured input instead. They still skip when an upstream branch did not
+    /// select them.
+    pub fn input_optional(&self) -> bool {
+        matches!(
+            self,
+            Self::CodeStage(_)
+                | Self::FileRead { .. }
+                | Self::FileCheck { .. }
+                | Self::HttpRequest(_)
+                | Self::GithubPr(_)
+                | Self::JiraIssue(_)
+        )
     }
 
     pub fn agent_tool(&self) -> Option<AgentTool> {
@@ -640,6 +918,15 @@ impl NodeKind {
                 Predicate::IsTrue => "Conditional Is True",
             },
             Self::HumanGate { .. } => "Human Gate",
+            Self::CodeStage(_) => "Code Stage",
+            Self::FileRead { .. } => "File Read",
+            Self::FileCheck { .. } => "File Check",
+            Self::HttpRequest(_) => "HTTP Request",
+            Self::JsonExtract { .. } => "JSON Extract",
+            Self::FileWrite { .. } => "File Write",
+            Self::Env { .. } => "Environment Variable",
+            Self::GithubPr(_) => "GitHub PR",
+            Self::JiraIssue(_) => "Jira Issue",
             Self::TextOutput => "Text Output",
             Self::CodeOutput { .. } => "Code Output",
             Self::ImageOutput => "Image Output",
@@ -662,6 +949,13 @@ impl NodeKind {
             Self::Logic { .. } => "Logic",
             Self::Conditional { .. } => "Conditional",
             Self::HumanGate { .. } => "Human Gate",
+            Self::CodeStage(_) => "Code",
+            Self::FileRead { .. } | Self::FileCheck { .. } | Self::FileWrite { .. } => "File",
+            Self::HttpRequest(_) => "HTTP",
+            Self::JsonExtract { .. } => "JSON",
+            Self::Env { .. } => "Environment",
+            Self::GithubPr(_) => "GitHub",
+            Self::JiraIssue(_) => "Jira",
             Self::TextOutput | Self::CodeOutput { .. } | Self::ImageOutput | Self::MediaOutput => {
                 "Output"
             }
@@ -674,20 +968,25 @@ impl NodeKind {
             | Self::Chat { .. }
             | Self::Image { .. }
             | Self::Scope { .. }
-            | Self::Media { .. } => {
-                "Input"
-            }
+            | Self::Media { .. }
+            | Self::Env { .. }
+            | Self::FileRead { .. } => "Input",
             Self::Agent(_) | Self::AgentGroup(_) => "Agent",
             Self::Tool(_) | Self::WorkflowTool(_) => "Tool",
+            Self::CodeStage(_)
+            | Self::FileCheck { .. }
+            | Self::HttpRequest(_)
+            | Self::JsonExtract { .. }
+            | Self::FileWrite { .. }
+            | Self::GithubPr(_)
+            | Self::JiraIssue(_) => "Pipeline",
             Self::Logic { .. } => "Logic",
             Self::Conditional { .. } | Self::HumanGate { .. } => "Control",
             Self::TextOutput
             | Self::CodeOutput { .. }
             | Self::ImageOutput
             | Self::MediaOutput
-            | Self::AgentOutput => {
-                "Output"
-            }
+            | Self::AgentOutput => "Output",
         }
     }
 }
@@ -778,7 +1077,7 @@ const CONDITIONAL_OUTPUTS: [PortDef; 3] = [
         label: "decision",
     },
 ];
-const HUMAN_GATE_OUTPUTS: [PortDef; 3] = [
+const HUMAN_GATE_OUTPUTS: [PortDef; 4] = [
     PortDef {
         id: PortId::Approved,
         data_type: DataType::Any,
@@ -788,6 +1087,36 @@ const HUMAN_GATE_OUTPUTS: [PortDef; 3] = [
         id: PortId::Rejected,
         data_type: DataType::Any,
         label: "rejected",
+    },
+    PortDef {
+        id: PortId::Decision,
+        data_type: DataType::Boolean,
+        label: "decision",
+    },
+    PortDef {
+        id: PortId::Response,
+        data_type: DataType::Text,
+        label: "response",
+    },
+];
+/// Every deterministic pipeline stage emits its primary payload on `Out` plus a
+/// `Decision` and exactly one of `True`/`False` carrying the same payload, so the
+/// existing conditional routing pattern selects exclusive downstream paths.
+const STAGE_OUTPUTS: [PortDef; 4] = [
+    PortDef {
+        id: PortId::Out,
+        data_type: DataType::Text,
+        label: "output",
+    },
+    PortDef {
+        id: PortId::True,
+        data_type: DataType::Text,
+        label: "true",
+    },
+    PortDef {
+        id: PortId::False,
+        data_type: DataType::Text,
+        label: "false",
     },
     PortDef {
         id: PortId::Decision,
@@ -1072,10 +1401,7 @@ impl Workflow {
             .values()
             .filter(|node| matches!(node.kind, NodeKind::AgentOutput))
             .count();
-        if !matches!(
-            (boundary_inputs, boundary_outputs),
-            (0, 0) | (1, 1)
-        ) {
+        if !matches!((boundary_inputs, boundary_outputs), (0, 0) | (1, 1)) {
             return Err(WorkflowError::invalid(
                 "callable workflows require exactly one In From Agent and one Out To Agent",
             ));
@@ -1311,14 +1637,12 @@ mod tests {
         assert!(workflow.remove_node(input));
         let error = workflow.validate().expect_err("single output is invalid");
         assert!(
-            error
-                .to_string()
-                .contains("callable workflows require exactly one In From Agent and one Out To Agent")
+            error.to_string().contains(
+                "callable workflows require exactly one In From Agent and one Out To Agent"
+            )
         );
-        workflow
-            .add_node(NodeKind::AgentInput, Point::default(), None);
-        workflow
-            .add_node(NodeKind::AgentInput, Point { x: 640.0, y: 0.0 }, None);
+        workflow.add_node(NodeKind::AgentInput, Point::default(), None);
+        workflow.add_node(NodeKind::AgentInput, Point { x: 640.0, y: 0.0 }, None);
         assert!(workflow.validate().is_err());
     }
 
@@ -1339,7 +1663,8 @@ mod tests {
             Point { x: 160.0, y: 0.0 },
             None,
         );
-        let boundary_input = workflow.add_node(NodeKind::AgentInput, Point { x: 320.0, y: 0.0 }, None);
+        let boundary_input =
+            workflow.add_node(NodeKind::AgentInput, Point { x: 320.0, y: 0.0 }, None);
         let boundary_output =
             workflow.add_node(NodeKind::AgentOutput, Point { x: 480.0, y: 0.0 }, None);
         let text_output = output(&mut workflow);
@@ -1353,7 +1678,9 @@ mod tests {
                 .is_err()
         );
         let chat = workflow.add_node(
-            NodeKind::Chat { text: "hello".into() },
+            NodeKind::Chat {
+                text: "hello".into(),
+            },
             Point { x: 640.0, y: 0.0 },
             None,
         );

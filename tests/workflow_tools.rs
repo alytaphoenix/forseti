@@ -1,17 +1,17 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use forseti::{
     broker::Broker,
     dispatch::{RunServices, ToolDispatcher, ToolInvocation},
-    external::ExternalRuntime,
+    external::{ExternalError, ExternalRuntime, PumpResult},
     files,
     model::{
-        AgentDefinition, AgentMode, AgentTool, DefaultEffect, GroupFlow, NodeId, NodeKind, Point,
-        PortId, Predicate, ReviewRequirements, RunId, StartPolicy, Workflow, WorkflowPolicy,
-        WorkflowToolDefinition,
+        AgentDefinition, AgentMode, AgentTool, CodeStageDefinition, DefaultEffect, GroupFlow,
+        HumanGateParameter, NodeId, NodeKind, Point, PortId, Predicate, ReviewRequirements, RunId,
+        StartPolicy, Workflow, WorkflowPolicy, WorkflowToolDefinition,
     },
     run::Runner,
-    store::{CallStatus, RunLifecycle, Store},
+    store::{CallStatus, RunLifecycle, Store, StoreError},
     task::{GroupRecord, TaskRecord, TaskStage},
 };
 
@@ -41,6 +41,7 @@ fn gated_child_workflow() -> (Workflow, NodeId) {
     let gate = workflow.add_node(
         NodeKind::HumanGate {
             instructions: "release the result".into(),
+            parameters: Vec::new(),
         },
         Point { x: 160.0, y: 0.0 },
         None,
@@ -53,6 +54,170 @@ fn gated_child_workflow() -> (Workflow, NodeId) {
         .connect(gate, PortId::Approved, output, PortId::In)
         .unwrap();
     (workflow, gate)
+}
+
+/// Exit status picks the branch: both routes reach the single AgentOutput, so the
+/// caller sees exactly the payload of the branch that ran.
+const ROUTER_SCRIPT: &str =
+    r#"input=$(cat); case "$input" in *pass*) printf approved;; *) printf rejected; exit 1;; esac"#;
+
+fn router_child_workflow() -> Workflow {
+    let mut workflow = Workflow::default();
+    let input = workflow.add_node(NodeKind::AgentInput, Point::default(), None);
+    let router = workflow.add_node(
+        NodeKind::CodeStage(CodeStageDefinition {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), ROUTER_SCRIPT.into()],
+            ..CodeStageDefinition::default()
+        }),
+        Point { x: 160.0, y: 0.0 },
+        None,
+    );
+    let output = workflow.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
+    workflow
+        .connect(input, PortId::Out, router, PortId::In)
+        .unwrap();
+    workflow
+        .connect(router, PortId::True, output, PortId::In)
+        .unwrap();
+    workflow
+        .connect(router, PortId::False, output, PortId::In)
+        .unwrap();
+    workflow
+}
+
+#[tokio::test]
+async fn workflow_tool_child_routes_on_code_stage_exit_status() {
+    for (input, expected) in [("pass this", "approved"), ("fail this", "rejected")] {
+        let dir = tempfile::tempdir().unwrap();
+        let child_path = dir.path().join("router.forseti.json");
+        files::save_workflow(&child_path, &router_child_workflow()).unwrap();
+        let (store, run_id) =
+            start_parent(parent_workflow(&child_path, true), None, dir.path()).await;
+        let task = active_task(&store, run_id).await;
+
+        let dispatch_store = store.clone();
+        let call = invocation(
+            run_id,
+            &task,
+            workflow_tool(&child_path),
+            serde_json::json!({"input": input}),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(20), async move {
+            Broker::new(dispatch_store).dispatch(call).await
+        })
+        .await
+        .expect("workflow tool call settles");
+        assert!(
+            !result.is_error,
+            "a nonzero child exit must not be a tool error: {input}: {}",
+            result.content
+        );
+        assert_eq!(result.content, expected);
+
+        let children = child_runs(&store, run_id);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].lifecycle, RunLifecycle::Completed);
+    }
+}
+
+fn answered_gate_child_workflow() -> (Workflow, NodeId) {
+    let mut workflow = Workflow::default();
+    let input = workflow.add_node(NodeKind::AgentInput, Point::default(), None);
+    let gate = workflow.add_node(
+        NodeKind::HumanGate {
+            instructions: "release the result".into(),
+            parameters: vec![
+                HumanGateParameter {
+                    name: "risk".into(),
+                    prompt: "Risk level".into(),
+                    required: true,
+                },
+                HumanGateParameter {
+                    name: "note".into(),
+                    prompt: "Notes".into(),
+                    required: false,
+                },
+            ],
+        },
+        Point { x: 160.0, y: 0.0 },
+        None,
+    );
+    let output = workflow.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
+    workflow
+        .connect(input, PortId::Out, gate, PortId::In)
+        .unwrap();
+    workflow
+        .connect(gate, PortId::Response, output, PortId::In)
+        .unwrap();
+    (workflow, gate)
+}
+
+#[tokio::test]
+async fn durable_child_gate_forwards_answers_through_the_external_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let child_path = dir.path().join("answered.forseti.json");
+    let (child, gate) = answered_gate_child_workflow();
+    files::save_workflow(&child_path, &child).unwrap();
+    let (store, run_id) = start_parent(parent_workflow(&child_path, true), None, dir.path()).await;
+    let task = active_task(&store, run_id).await;
+
+    let dispatch_store = store.clone();
+    let call = invocation(
+        run_id,
+        &task,
+        workflow_tool(&child_path),
+        serde_json::json!({"input": "keep this"}),
+    );
+    let spawned = tokio::spawn(async move { Broker::new(dispatch_store).dispatch(call).await });
+
+    let child_run = wait_for_child_gate(&store, run_id).await;
+    let child_id = child_run.id;
+    let runtime = ExternalRuntime::new(
+        store.clone(),
+        RunServices {
+            run_id: child_id,
+            dispatcher: Arc::new(Broker::new(store.clone())),
+        },
+    );
+    let blank = runtime
+        .resolve_human(
+            child_id,
+            gate,
+            true,
+            BTreeMap::from([("risk".to_owned(), "   ".to_owned())]),
+        )
+        .await;
+    assert!(
+        matches!(blank, Err(ExternalError::Store(StoreError::Conflict))),
+        "a blank required answer must not resolve the gate: {blank:?}"
+    );
+    assert!(wait_for_child_gate(&store, run_id).await.id == child_id);
+
+    let resolved = runtime
+        .resolve_human(
+            child_id,
+            gate,
+            true,
+            BTreeMap::from([
+                ("risk".to_owned(), "high".to_owned()),
+                ("ignored".to_owned(), "discarded".to_owned()),
+            ]),
+        )
+        .await
+        .expect("gate resolves");
+    assert_eq!(resolved, PumpResult::Finished(RunLifecycle::Completed));
+
+    let result = tokio::time::timeout(Duration::from_secs(10), spawned)
+        .await
+        .expect("dispatch settles")
+        .expect("dispatch task");
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(result.content, r#"{"note":"","risk":"high"}"#);
+    assert_eq!(
+        store.load_run(child_id).unwrap().lifecycle,
+        RunLifecycle::Completed
+    );
 }
 
 fn workflow_tool(path: &Path) -> WorkflowToolDefinition {
@@ -109,7 +274,11 @@ fn parent_workflow(tool_path: &Path, allow: bool) -> Workflow {
     workflow
 }
 
-async fn start_parent(workflow: Workflow, source_path: Option<&Path>, dir: &Path) -> (Arc<Store>, RunId) {
+async fn start_parent(
+    workflow: Workflow,
+    source_path: Option<&Path>,
+    dir: &Path,
+) -> (Arc<Store>, RunId) {
     let store = Store::open(dir.join("runtime.redb")).unwrap();
     let runner = Runner::new(workflow.clone(), dir.to_path_buf()).unwrap();
     let record = store
@@ -253,7 +422,10 @@ async fn workflow_tool_human_gate_blocks_until_resolved() {
             dispatcher: Arc::new(Broker::new(store.clone())),
         },
     );
-    runtime.resolve_human(child_id, gate, true).await.unwrap();
+    runtime
+        .resolve_human(child_id, gate, true, BTreeMap::new())
+        .await
+        .unwrap();
 
     let result = tokio::time::timeout(Duration::from_secs(10), spawned)
         .await
@@ -288,7 +460,11 @@ async fn workflow_tool_default_deny_rejects_before_child() {
     .await
     .expect("denied call settles fast");
     assert!(result.is_error, "{}", result.content);
-    assert!(result.content.contains("policy denied"), "{}", result.content);
+    assert!(
+        result.content.contains("policy denied"),
+        "{}",
+        result.content
+    );
     assert_eq!(child_runs(&store, run_id).len(), 0);
 }
 
@@ -330,10 +506,12 @@ async fn workflow_tool_invalid_boundary_is_a_call_error() {
             != Some("agent_input")
     });
     broken["edges"] = serde_json::json!([]);
-    std::fs::write(&broken_path, serde_json::to_vec_pretty(&broken).expect("broken json"))
-        .expect("write");
-    let (store, run_id) =
-        start_parent(parent_workflow(&broken_path, true), None, dir.path()).await;
+    std::fs::write(
+        &broken_path,
+        serde_json::to_vec_pretty(&broken).expect("broken json"),
+    )
+    .expect("write");
+    let (store, run_id) = start_parent(parent_workflow(&broken_path, true), None, dir.path()).await;
     let task = active_task(&store, run_id).await;
     let broker = Broker::new(store.clone());
 
@@ -349,11 +527,7 @@ async fn workflow_tool_invalid_boundary_is_a_call_error() {
     .await
     .expect("broken workflow call settles");
     assert!(result.is_error);
-    assert!(
-        result.content.contains("exactly one"),
-        "{}",
-        result.content
-    );
+    assert!(result.content.contains("exactly one"), "{}", result.content);
     assert_eq!(child_runs(&store, run_id).len(), 0);
 }
 
@@ -391,8 +565,12 @@ async fn workflow_tool_recursion_is_rejected_without_child() {
     let dir = tempfile::tempdir().unwrap();
     let child_path = dir.path().join("child.forseti.json");
     files::save_workflow(&child_path, &child_workflow()).unwrap();
-    let (store, run_id) =
-        start_parent(parent_workflow(&child_path, true), Some(&child_path), dir.path()).await;
+    let (store, run_id) = start_parent(
+        parent_workflow(&child_path, true),
+        Some(&child_path),
+        dir.path(),
+    )
+    .await;
     let task = active_task(&store, run_id).await;
     let broker = Broker::new(store.clone());
 

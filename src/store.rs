@@ -934,18 +934,15 @@ mod tests {
                 assert_eq!(tool.description, "Summarize a document");
                 assert_eq!(tool.path, std::path::Path::new("/tmp/child.forseti.json"));
             }
-            AgentTool::Command(_) => panic!("workflow tool must round-trip as the workflow variant"),
+            AgentTool::Command(_) => {
+                panic!("workflow tool must round-trip as the workflow variant")
+            }
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::open(dir.path().join("runtime.redb")).expect("store");
         let run = store
-            .create_run(
-                None,
-                dir.path().to_path_buf(),
-                Workflow::default(),
-                None,
-            )
+            .create_run(None, dir.path().to_path_buf(), Workflow::default(), None)
             .expect("create run");
         assert_eq!(run.parent, None);
         let legacy = LegacyRunRecord {

@@ -5,9 +5,9 @@ use forseti::{
     dispatch::RunServices,
     external::ExternalRuntime,
     model::{
-        AgentDefinition, AgentMode, AgentTool, BinaryValue, CommandTool, DefaultEffect,
-        ImageValue, NodeKind, Point, PortId, ReviewMode, ReviewRequirements, Value, Workflow,
-        WorkflowPolicy, WorkflowToolDefinition,
+        AgentDefinition, AgentMode, AgentTool, BinaryValue, CommandTool, DefaultEffect, ImageValue,
+        NodeKind, Point, PortId, ReviewMode, ReviewRequirements, Value, Workflow, WorkflowPolicy,
+        WorkflowToolDefinition,
     },
     run::{ReceivedValue, Runner},
     store::{CallRecord, CallStatus, RunLifecycle, Store, WorkflowCallParent},
@@ -211,12 +211,7 @@ async fn stale_workflow_call_cancels_child_run() {
     {
         let store = Store::open(&database).unwrap();
         let run = store
-            .create_run(
-                None,
-                dir.path().to_path_buf(),
-                Workflow::default(),
-                None,
-            )
+            .create_run(None, dir.path().to_path_buf(), Workflow::default(), None)
             .unwrap();
         run_id = run.id;
         let child_runner =

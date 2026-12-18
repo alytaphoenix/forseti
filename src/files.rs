@@ -196,7 +196,114 @@ mod tests {
         let gate = workflow.add_node(
             NodeKind::HumanGate {
                 instructions: "check".into(),
+                parameters: vec![
+                    crate::model::HumanGateParameter {
+                        name: "risk".into(),
+                        prompt: "Risk level".into(),
+                        required: true,
+                    },
+                    crate::model::HumanGateParameter {
+                        name: "note".into(),
+                        prompt: "Notes".into(),
+                        required: false,
+                    },
+                ],
             },
+            Point::default(),
+            None,
+        );
+        let code_stage = workflow.add_node(
+            NodeKind::CodeStage(crate::model::CodeStageDefinition {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "cat".into()],
+                working_dir: Some("/tmp".into()),
+                timeout_secs: 12,
+            }),
+            Point::default(),
+            None,
+        );
+        let file_read = workflow.add_node(
+            NodeKind::FileRead {
+                path: "/tmp/forseti-stage-input.txt".into(),
+                max_bytes: 4_096,
+            },
+            Point::default(),
+            None,
+        );
+        let file_check = workflow.add_node(
+            NodeKind::FileCheck {
+                path: "/tmp/forseti-stage-input.txt".into(),
+                max_bytes: 2_048,
+                predicate: crate::model::FilePredicate::Matches("^done".into()),
+            },
+            Point::default(),
+            None,
+        );
+        let http_request = workflow.add_node(
+            NodeKind::HttpRequest(crate::model::HttpRequestDefinition {
+                url: "https://example.test/hooks/forseti".into(),
+                method: crate::model::HttpMethod::Post,
+                headers: vec![crate::model::HttpHeader {
+                    name: "X-Forseti".into(),
+                    value: "1".into(),
+                }],
+                body: "{\"run\":true}".into(),
+                timeout_secs: 45,
+            }),
+            Point::default(),
+            None,
+        );
+        let json_extract = workflow.add_node(
+            NodeKind::JsonExtract {
+                pointer: "/a/b/0".into(),
+            },
+            Point::default(),
+            None,
+        );
+        let file_write = workflow.add_node(
+            NodeKind::FileWrite {
+                path: "/tmp/forseti-stage-output.txt".into(),
+            },
+            Point::default(),
+            None,
+        );
+        let environment = workflow.add_node(
+            NodeKind::Env {
+                name: "PATH".into(),
+            },
+            Point::default(),
+            None,
+        );
+        let pull_request = workflow.add_node(
+            NodeKind::GithubPr(crate::model::GithubPrDefinition {
+                action: crate::model::GithubPrAction::Comment,
+                gh_path: "/usr/local/bin/gh".into(),
+                repo: "owner/repo".into(),
+                reference: "17".into(),
+                title: "Title".into(),
+                base: "main".into(),
+                head: "feature".into(),
+                draft: true,
+                body: "comment".into(),
+                working_dir: Some("/tmp".into()),
+                timeout_secs: 60,
+            }),
+            Point::default(),
+            None,
+        );
+        let jira_issue = workflow.add_node(
+            NodeKind::JiraIssue(crate::model::JiraIssueDefinition {
+                action: crate::model::JiraAction::Comment,
+                base_url: "https://forseti.atlassian.net".into(),
+                email: "ops@example.test".into(),
+                token_env: "JIRA_TOKEN".into(),
+                project: "PROJ".into(),
+                issue_key: "PROJ-1".into(),
+                issue_type: "Task".into(),
+                summary: "Summary".into(),
+                description: "comment".into(),
+                timeout_secs: 15,
+            }),
             Point::default(),
             None,
         );
@@ -238,9 +345,56 @@ mod tests {
         workflow
             .connect(gate, PortId::Decision, text_output, PortId::In)
             .expect("gate decision");
+        workflow
+            .connect(gate, PortId::Response, code_stage, PortId::In)
+            .expect("gate response");
+        workflow
+            .connect(code_stage, PortId::True, json_extract, PortId::In)
+            .expect("stage true");
+        workflow
+            .connect(code_stage, PortId::Decision, logic, PortId::In)
+            .expect("stage decision");
+        workflow
+            .connect(code_stage, PortId::False, text_output, PortId::In)
+            .expect("stage false");
+        workflow
+            .connect(json_extract, PortId::Out, file_write, PortId::In)
+            .expect("json extract");
+        workflow
+            .connect(file_read, PortId::Out, conditional, PortId::In)
+            .expect("file read");
+        workflow
+            .connect(file_check, PortId::Out, file_write, PortId::In)
+            .expect("file check");
+        workflow
+            .connect(environment, PortId::Out, http_request, PortId::In)
+            .expect("environment");
+        workflow
+            .connect(http_request, PortId::Out, pull_request, PortId::In)
+            .expect("http request");
+        workflow
+            .connect(pull_request, PortId::Out, code_output, PortId::In)
+            .expect("pull request");
+        workflow
+            .connect(jira_issue, PortId::False, text_output, PortId::In)
+            .expect("jira issue");
         save_workflow(&path, &workflow).expect("save");
         let saved = fs::read_to_string(&path).expect("read");
         assert!(saved.contains("\"api_key_env\": \"CUSTOM_KEY\""));
+        for kind in [
+            "code_stage",
+            "file_read",
+            "file_check",
+            "http_request",
+            "json_extract",
+            "file_write",
+            "env",
+            "github_pr",
+            "jira_issue",
+        ] {
+            assert!(saved.contains(&format!("\"kind\": \"{kind}\"")), "{kind}");
+        }
+        assert!(saved.contains("\"required\": true"));
         assert_eq!(load_workflow(&path).expect("load"), workflow);
     }
 
@@ -298,7 +452,10 @@ mod tests {
         legacy["format_version"] = serde_json::json!(2);
         fs::write(&path, serde_json::to_vec_pretty(&legacy).expect("legacy")).expect("write");
         let migrated = load_workflow(&path).expect("migrate");
-        assert_eq!(migrated.format_version, crate::model::WORKFLOW_FORMAT_VERSION);
+        assert_eq!(
+            migrated.format_version,
+            crate::model::WORKFLOW_FORMAT_VERSION
+        );
         assert_eq!(migrated, workflow);
     }
 }

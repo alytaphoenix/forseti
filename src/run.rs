@@ -10,8 +10,8 @@ use crate::{
     agent::{self, AgentRequest},
     dispatch::{RunServices, ToolDispatcher},
     model::{
-        AgentMode, AgentTool, DataType, GroupFlow, GroupId, NodeId, NodeKind, PortId,
-        ReviewRequirements, RunId, StartPolicy, TaskId, Value as GraphValue, Workflow,
+        AgentMode, AgentTool, DataType, GroupFlow, GroupId, HumanGateParameter, NodeId, NodeKind,
+        PortId, ReviewRequirements, RunId, StartPolicy, TaskId, Value as GraphValue, Workflow,
         WorkflowError,
     },
     tool,
@@ -64,7 +64,7 @@ pub struct NodeOutput {
 }
 
 impl NodeOutput {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self::default()
     }
 }
@@ -89,6 +89,8 @@ pub struct PendingHuman {
     pub title: String,
     pub instructions: String,
     pub values: Vec<ReceivedValue>,
+    #[serde(default)]
+    pub parameters: Vec<HumanGateParameter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -196,11 +198,10 @@ impl NodeExecution {
                     .map(|()| NodeOutput::empty())
             }
             NodeKind::WorkflowTool(definition) => {
-                if let Err(message) =
-                    tool::validate_agent_tool(&AgentTool::Workflow(definition.clone()))
-                    .and_then(|()| {
-                        crate::workflow_tool::resolve(&definition, &self.run_working_dir)
-                    })
+                if let Err(message) = tool::validate_agent_tool(&AgentTool::Workflow(
+                    definition.clone(),
+                ))
+                .and_then(|()| crate::workflow_tool::resolve(&definition, &self.run_working_dir))
                 {
                     return Err(NodeFailure::new(message));
                 }
@@ -311,6 +312,17 @@ impl NodeExecution {
             NodeKind::HumanGate { .. } => {
                 Err(NodeFailure::new("human gates are resolved by the runner"))
             }
+            kind @ (NodeKind::CodeStage(_)
+            | NodeKind::FileRead { .. }
+            | NodeKind::FileCheck { .. }
+            | NodeKind::HttpRequest(_)
+            | NodeKind::JsonExtract { .. }
+            | NodeKind::FileWrite { .. }
+            | NodeKind::Env { .. }
+            | NodeKind::GithubPr(_)
+            | NodeKind::JiraIssue(_)) => {
+                crate::stage::execute(&kind, self.received, &self.run_working_dir).await
+            }
             NodeKind::TextOutput => validate_output(
                 self.received.iter(),
                 "Text",
@@ -367,6 +379,8 @@ impl Runner {
                 "agent-boundary workflows must be invoked through a Workflow Tool".into(),
             ));
         }
+        let mut workflow = workflow;
+        agent::resolve_skills(&mut workflow, &run_working_dir).map_err(WorkflowError::Invalid)?;
         let order = workflow.topological_order()?;
         let runs = workflow
             .nodes
@@ -392,6 +406,8 @@ impl Runner {
         input: String,
     ) -> Result<Self, WorkflowError> {
         validate_callable(&workflow)?;
+        let mut workflow = workflow;
+        agent::resolve_skills(&mut workflow, &run_working_dir).map_err(WorkflowError::Invalid)?;
         let order = workflow.topological_order()?;
         let runs = workflow
             .nodes
@@ -505,18 +521,31 @@ impl Runner {
             let id = self.order[self.cursor];
             let node = self.workflow.nodes[&id].clone();
             let received = self.runs[&id].received.clone();
-            if node.kind.has_data_input() && received.is_empty() {
+            let has_incoming_data = self
+                .workflow
+                .edges
+                .iter()
+                .any(|edge| edge.to == id && edge.to_port != PortId::Tools);
+            if node.kind.has_data_input()
+                && received.is_empty()
+                && (!node.kind.input_optional() || has_incoming_data)
+            {
                 self.set_status(id, NodeStatus::Skipped, Vec::new());
                 self.cursor += 1;
                 continue;
             }
 
-            if let NodeKind::HumanGate { instructions } = &node.kind {
+            if let NodeKind::HumanGate {
+                instructions,
+                parameters,
+            } = &node.kind
+            {
                 let pending = PendingHuman {
                     node_id: id,
                     title: node.title.clone(),
                     instructions: instructions.clone(),
                     values: received,
+                    parameters: parameters.clone(),
                 };
                 self.runs
                     .get_mut(&id)
@@ -710,11 +739,31 @@ impl Runner {
         true
     }
 
-    pub fn resolve_human(&mut self, id: NodeId, approved: bool) -> bool {
-        if !self
+    /// Resolve a waiting human gate. `answers` are normalized against the gate's
+    /// declared parameters: only declared names survive, unanswered optional
+    /// parameters become empty strings. Approving with a blank required answer
+    /// returns `false` and leaves the gate pending.
+    pub fn resolve_human(
+        &mut self,
+        id: NodeId,
+        approved: bool,
+        answers: BTreeMap<String, String>,
+    ) -> bool {
+        let Some(pending) = self
             .pending_human
             .as_ref()
-            .is_some_and(|pending| pending.node_id == id)
+            .filter(|pending| pending.node_id == id)
+        else {
+            return false;
+        };
+        let normalized = normalize_gate_answers(&pending.parameters, &answers);
+        if approved
+            && pending.parameters.iter().any(|parameter| {
+                parameter.required
+                    && normalized
+                        .get(&parameter.name)
+                        .is_none_or(|value| value.trim().is_empty())
+            })
         {
             return false;
         }
@@ -735,6 +784,14 @@ impl Runner {
                 .collect::<Vec<_>>(),
         );
         emitted.insert(PortId::Decision, vec![decision]);
+        if approved {
+            emitted.insert(
+                PortId::Response,
+                vec![Arc::new(GraphValue::Text(
+                    serde_json::to_string(&normalized).expect("string map is serializable"),
+                ))],
+            );
+        }
         self.propagate(id, &emitted);
         if let Some(run) = self.runs.get_mut(&id) {
             run.emitted = emitted;
@@ -865,8 +922,44 @@ pub fn validate_for_run(workflow: &Workflow, run_working_dir: &Path) -> Result<(
             }
             _ => {}
         }
+        if let Err(error) = crate::stage::validate_kind(&node.kind) {
+            return Err(format!("{}: {error}", node.title));
+        }
+        if let Some(directory) = crate::stage::configured_working_dir(&node.kind) {
+            let resolved = if directory.is_absolute() {
+                directory.to_path_buf()
+            } else {
+                run_working_dir.join(directory)
+            };
+            if !resolved.is_dir() {
+                return Err(format!(
+                    "{}: working directory does not exist: {}",
+                    node.title,
+                    resolved.display()
+                ));
+            }
+        }
     }
+    let mut resolved = workflow.clone();
+    agent::resolve_skills(&mut resolved, run_working_dir)?;
     crate::external::validate_external(workflow)
+}
+
+/// Answers restricted to the gate's declared parameters, in parameter order,
+/// with empty strings for unanswered optional parameters.
+fn normalize_gate_answers(
+    parameters: &[HumanGateParameter],
+    answers: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    parameters
+        .iter()
+        .map(|parameter| {
+            (
+                parameter.name.clone(),
+                answers.get(&parameter.name).cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 pub fn validate_callable(workflow: &Workflow) -> Result<(), WorkflowError> {
@@ -1100,7 +1193,11 @@ mod tests {
     use crate::model::CommandTool;
     use crate::{
         dispatch::ToolInvocation,
-        model::{AgentDefinition, LogicOperation, Point, Predicate},
+        model::{
+            AgentDefinition, CodeStageDefinition, FilePredicate, GithubPrAction,
+            GithubPrDefinition, HttpHeader, HttpMethod, HttpRequestDefinition, HumanGateParameter,
+            JiraAction, JiraIssueDefinition, LogicOperation, Point, Predicate,
+        },
     };
 
     #[derive(Debug)]
@@ -1129,8 +1226,11 @@ mod tests {
     }
 
     async fn run(workflow: Workflow) -> Runner {
-        let mut runner =
-            Runner::new(workflow.clone(), std::env::current_dir().expect("cwd")).expect("runner");
+        run_in(workflow, &std::env::current_dir().expect("cwd")).await
+    }
+
+    async fn run_in(workflow: Workflow, working_dir: &Path) -> Runner {
+        let mut runner = Runner::new(workflow, working_dir.to_path_buf()).expect("runner");
         let services = services();
         loop {
             match runner.next_step(&services) {
@@ -1140,7 +1240,7 @@ mod tests {
                     runner.complete(id, result);
                 }
                 RunStep::WaitForHuman(pending) => {
-                    runner.resolve_human(pending.node_id, true);
+                    runner.resolve_human(pending.node_id, true, BTreeMap::new());
                 }
                 RunStep::WaitForAgents(_) => panic!("unexpected durable group in embedded test"),
                 RunStep::Finished(_) => break,
@@ -1163,7 +1263,7 @@ mod tests {
                 }
                 RunStep::WaitForHuman(pending) => {
                     let (_, approved) = decisions.next().expect("decision");
-                    runner.resolve_human(pending.node_id, approved);
+                    runner.resolve_human(pending.node_id, approved, BTreeMap::new());
                 }
                 RunStep::WaitForAgents(_) => panic!("unexpected durable group in embedded test"),
                 RunStep::Finished(_) => break,
@@ -1182,6 +1282,143 @@ mod tests {
 
     fn output(workflow: &mut Workflow, x: f32) -> NodeId {
         workflow.add_node(NodeKind::TextOutput, Point { x, y: 120.0 }, None)
+    }
+
+    fn code_stage(program: &str, script: &str) -> NodeKind {
+        NodeKind::CodeStage(CodeStageDefinition {
+            program: program.into(),
+            args: vec!["-c".into(), script.into()],
+            ..CodeStageDefinition::default()
+        })
+    }
+
+    /// Exit status picks the exclusive branch; stdout is the payload either way.
+    const ROUTER_SCRIPT: &str = r#"input=$(cat); case "$input" in *pass*) printf approved;; *) printf rejected; exit 1;; esac"#;
+
+    fn emitted_text(runner: &Runner, id: NodeId, port: PortId) -> Option<String> {
+        let value = runner.node_run(id)?.emitted.get(&port)?.first()?.clone();
+        match value.as_ref() {
+            GraphValue::Text(text) => Some(text.clone()),
+            other => panic!(
+                "expected text on {port:?}, received {}",
+                other.data_type().label()
+            ),
+        }
+    }
+
+    fn emitted_decision(runner: &Runner, id: NodeId) -> Option<bool> {
+        let value = runner
+            .node_run(id)?
+            .emitted
+            .get(&PortId::Decision)?
+            .first()?
+            .clone();
+        match value.as_ref() {
+            GraphValue::Boolean(decision) => Some(*decision),
+            other => panic!(
+                "expected boolean decision, received {}",
+                other.data_type().label()
+            ),
+        }
+    }
+
+    /// One-shot HTTP server answering `responses` in order, recording each request
+    /// so tests can assert method, path, headers, and body without a live service.
+    fn spawn_test_server(responses: &[(u16, &str)]) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let responses: Vec<(u16, String)> = responses
+            .iter()
+            .map(|&(status, body)| (status, body.to_owned()))
+            .collect();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut bytes: Vec<u8> = Vec::new();
+                let mut chunk = [0_u8; 4_096];
+                loop {
+                    let read = stream.read(&mut chunk).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..read]);
+                    let head = String::from_utf8_lossy(&bytes)
+                        .find("\r\n\r\n")
+                        .map(|end| (end, String::from_utf8_lossy(&bytes[..end]).into_owned()));
+                    if let Some((end, head)) = head {
+                        let declared = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("Content-Length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if bytes.len() >= end + 4 + declared {
+                            break;
+                        }
+                    }
+                }
+                let _ = sender.send(String::from_utf8_lossy(&bytes).into_owned());
+                let head = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), receiver)
+    }
+
+    fn request_line(request: &str) -> String {
+        request.lines().next().expect("request line").to_owned()
+    }
+
+    fn request_body(request: &str) -> serde_json::Value {
+        let body = request.split("\r\n\r\n").nth(1).expect("request body");
+        serde_json::from_str(body).expect("json request body")
+    }
+
+    fn received_text(runner: &Runner, id: NodeId) -> String {
+        runner
+            .node_run(id)
+            .expect("run")
+            .received
+            .iter()
+            .map(|value| match value.value.as_ref() {
+                GraphValue::Text(text) => text.clone(),
+                other => panic!(
+                    "expected text input, received {}",
+                    other.data_type().label()
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn fake_executable(root: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("permissions");
+        path
+    }
+
+    fn gate_parameters() -> Vec<HumanGateParameter> {
+        vec![
+            HumanGateParameter {
+                name: "risk".into(),
+                prompt: "Risk level".into(),
+                required: true,
+            },
+            HumanGateParameter {
+                name: "note".into(),
+                prompt: "Notes".into(),
+                required: false,
+            },
+        ]
     }
 
     #[tokio::test]
@@ -1231,6 +1468,7 @@ mod tests {
         let gate = workflow.add_node(
             NodeKind::HumanGate {
                 instructions: "release the output".into(),
+                parameters: Vec::new(),
             },
             Point { x: 320.0, y: 0.0 },
             None,
@@ -1264,7 +1502,7 @@ mod tests {
                     runner.complete(id, result);
                 }
                 RunStep::WaitForHuman(pending) => {
-                    runner.resolve_human(pending.node_id, true);
+                    runner.resolve_human(pending.node_id, true, BTreeMap::new());
                 }
                 RunStep::WaitForAgents(_) => panic!("unexpected durable group in embedded test"),
                 RunStep::Finished(_) => break,
@@ -1356,6 +1594,7 @@ mod tests {
         let gate = workflow.add_node(
             NodeKind::HumanGate {
                 instructions: "reject me".into(),
+                parameters: Vec::new(),
             },
             Point { x: 160.0, y: 0.0 },
             None,
@@ -1391,6 +1630,7 @@ mod tests {
         let gate = workflow.add_node(
             NodeKind::HumanGate {
                 instructions: "pause".into(),
+                parameters: Vec::new(),
             },
             Point { x: 160.0, y: 0.0 },
             None,
@@ -1753,5 +1993,934 @@ mod tests {
             NodeStatus::Failed
         );
         assert!(runner.node_run(image_output).expect("run").diagnostics[0].contains("Text"));
+    }
+
+    struct RouterFixture {
+        workflow: Workflow,
+        router: NodeId,
+        approved: NodeId,
+        rejected: NodeId,
+    }
+
+    fn router_fixture() -> RouterFixture {
+        let mut workflow = Workflow::default();
+        let input = workflow.add_node(NodeKind::AgentInput, Point { x: 0.0, y: 0.0 }, None);
+        let router = workflow.add_node(
+            code_stage("/bin/sh", ROUTER_SCRIPT),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let approved = workflow.add_node(
+            code_stage("/bin/sh", "printf yes"),
+            Point { x: 320.0, y: -80.0 },
+            None,
+        );
+        let rejected = workflow.add_node(
+            code_stage("/bin/sh", "printf no"),
+            Point { x: 320.0, y: 80.0 },
+            None,
+        );
+        let sink = workflow.add_node(NodeKind::AgentOutput, Point { x: 480.0, y: 0.0 }, None);
+        workflow
+            .connect(input, PortId::Out, router, PortId::In)
+            .expect("input");
+        workflow
+            .connect(router, PortId::True, approved, PortId::In)
+            .expect("true");
+        workflow
+            .connect(router, PortId::False, rejected, PortId::In)
+            .expect("false");
+        workflow
+            .connect(approved, PortId::Out, sink, PortId::In)
+            .expect("approved");
+        workflow
+            .connect(rejected, PortId::Out, sink, PortId::In)
+            .expect("rejected");
+        RouterFixture {
+            workflow,
+            router,
+            approved,
+            rejected,
+        }
+    }
+
+    #[tokio::test]
+    async fn code_stage_exit_status_selects_one_exclusive_branch() {
+        let fixture = router_fixture();
+        let passing = run_callable(fixture.workflow.clone(), "pass now").await;
+        assert_eq!(passing.finish_status(), RunStatus::Completed);
+        assert_eq!(passing.agent_output().as_deref(), Some("yes"));
+        assert_eq!(
+            emitted_text(&passing, fixture.router, PortId::Out).as_deref(),
+            Some("approved")
+        );
+        assert_eq!(emitted_decision(&passing, fixture.router), Some(true));
+        assert!(
+            !passing
+                .node_run(fixture.router)
+                .expect("router")
+                .emitted
+                .contains_key(&PortId::False)
+        );
+        assert_eq!(
+            passing.node_run(fixture.rejected).expect("rejected").status,
+            NodeStatus::Skipped
+        );
+
+        let failing = run_callable(fixture.workflow, "fail now").await;
+        assert_eq!(
+            failing.finish_status(),
+            RunStatus::Completed,
+            "a nonzero exit is a route, not a failed run"
+        );
+        assert_eq!(failing.agent_output().as_deref(), Some("no"));
+        assert_eq!(
+            emitted_text(&failing, fixture.router, PortId::False).as_deref(),
+            Some("rejected")
+        );
+        assert_eq!(emitted_decision(&failing, fixture.router), Some(false));
+        assert!(
+            !failing
+                .node_run(fixture.router)
+                .expect("router")
+                .emitted
+                .contains_key(&PortId::True)
+        );
+        assert_eq!(
+            failing.node_run(fixture.approved).expect("approved").status,
+            NodeStatus::Skipped
+        );
+    }
+
+    #[tokio::test]
+    async fn code_stage_echoes_upstream_text_through_the_whole_graph() {
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "hello stage", 0.0);
+        let stage = workflow.add_node(
+            NodeKind::CodeStage(CodeStageDefinition {
+                program: "/bin/cat".into(),
+                args: Vec::new(),
+                ..CodeStageDefinition::default()
+            }),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let sink = output(&mut workflow, 320.0);
+        workflow
+            .connect(source, PortId::Out, stage, PortId::In)
+            .expect("stage");
+        workflow
+            .connect(stage, PortId::Out, sink, PortId::In)
+            .expect("sink");
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        assert_eq!(
+            emitted_text(&runner, stage, PortId::Out).as_deref(),
+            Some("hello stage")
+        );
+        assert_eq!(received_text(&runner, sink), "hello stage");
+    }
+
+    #[tokio::test]
+    async fn standalone_code_stage_runs_with_empty_stdin() {
+        let mut workflow = Workflow::default();
+        let stage = workflow.add_node(
+            code_stage(
+                "/bin/sh",
+                r#"if [ -n "$(cat)" ]; then printf got-input; else printf empty; fi"#,
+            ),
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
+        let sink = output(&mut workflow, 160.0);
+        workflow
+            .connect(stage, PortId::Out, sink, PortId::In)
+            .expect("connect");
+        let runner = run(workflow).await;
+        assert_eq!(
+            runner.node_run(stage).expect("stage").status,
+            NodeStatus::Succeeded
+        );
+        assert_eq!(
+            emitted_text(&runner, stage, PortId::Out).as_deref(),
+            Some("empty")
+        );
+    }
+
+    #[tokio::test]
+    async fn file_read_feeds_a_conditional_and_only_one_branch_writes() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("note.txt"), "keep this line").expect("note");
+        let mut workflow = Workflow::default();
+        let read = workflow.add_node(
+            NodeKind::FileRead {
+                path: root.path().join("note.txt"),
+                max_bytes: 1_024,
+            },
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
+        let conditional = workflow.add_node(
+            NodeKind::Conditional {
+                predicate: Predicate::Contains("keep".into()),
+            },
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let kept = workflow.add_node(
+            NodeKind::FileWrite {
+                path: root.path().join("kept.txt"),
+            },
+            Point { x: 320.0, y: -80.0 },
+            None,
+        );
+        let dropped = workflow.add_node(
+            NodeKind::FileWrite {
+                path: root.path().join("dropped.txt"),
+            },
+            Point { x: 320.0, y: 80.0 },
+            None,
+        );
+        workflow
+            .connect(read, PortId::Out, conditional, PortId::In)
+            .expect("read");
+        workflow
+            .connect(conditional, PortId::True, kept, PortId::In)
+            .expect("true");
+        workflow
+            .connect(conditional, PortId::False, dropped, PortId::In)
+            .expect("false");
+
+        let runner = run_in(workflow, root.path()).await;
+        assert_eq!(
+            runner.node_run(kept).expect("kept").status,
+            NodeStatus::Succeeded
+        );
+        assert_eq!(
+            runner.node_run(dropped).expect("dropped").status,
+            NodeStatus::Skipped
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("kept.txt")).expect("kept file"),
+            "keep this line"
+        );
+        assert!(!root.path().join("dropped.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn file_check_predicates_report_decision_and_payload() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("present.txt"), "done already").expect("present");
+        std::fs::write(root.path().join("empty.txt"), "").expect("empty");
+        let cases = [
+            (
+                "exists",
+                "present.txt",
+                FilePredicate::Exists,
+                true,
+                "done already",
+            ),
+            (
+                "not-exists",
+                "absent.txt",
+                FilePredicate::NotExists,
+                true,
+                "",
+            ),
+            (
+                "contains",
+                "present.txt",
+                FilePredicate::Contains("already".into()),
+                true,
+                "done already",
+            ),
+            (
+                "matches",
+                "present.txt",
+                FilePredicate::Matches("^done".into()),
+                true,
+                "done already",
+            ),
+            ("is-empty", "empty.txt", FilePredicate::IsEmpty, true, ""),
+            (
+                "contains-missing",
+                "present.txt",
+                FilePredicate::Contains("absent".into()),
+                false,
+                "done already",
+            ),
+        ];
+        let mut workflow = Workflow::default();
+        let ids = cases
+            .iter()
+            .map(|(_, path, predicate, _, _)| {
+                workflow.add_node(
+                    NodeKind::FileCheck {
+                        path: root.path().join(path),
+                        max_bytes: 1_024,
+                        predicate: predicate.clone(),
+                    },
+                    Point { x: 0.0, y: 0.0 },
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        let runner = run_in(workflow, root.path()).await;
+        for ((name, _, _, decision, payload), id) in cases.into_iter().zip(ids) {
+            let node_run = runner.node_run(id).expect(name);
+            assert_eq!(node_run.status, NodeStatus::Succeeded, "{name}");
+            assert_eq!(emitted_decision(&runner, id), Some(decision), "{name}");
+            let branch = if decision {
+                PortId::True
+            } else {
+                PortId::False
+            };
+            assert_eq!(
+                emitted_text(&runner, id, branch).as_deref(),
+                Some(payload),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_stage_configuration_is_rejected_before_the_run_starts() {
+        let mut workflow = Workflow::default();
+        workflow.add_node(
+            NodeKind::FileCheck {
+                path: PathBuf::from("present.txt"),
+                max_bytes: 1_024,
+                predicate: FilePredicate::Matches("(unclosed".into()),
+            },
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
+        let error = validate_for_run(&workflow, &std::env::current_dir().expect("cwd"))
+            .expect_err("an invalid predicate regex must not start a run");
+        assert!(error.contains("invalid regular expression"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn json_extract_resolves_pointers_and_fails_when_unmatched() {
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, r#"{"a":{"b":["x",2]}}"#, 0.0);
+        let first = workflow.add_node(
+            NodeKind::JsonExtract {
+                pointer: "/a/b/0".into(),
+            },
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let second = workflow.add_node(
+            NodeKind::JsonExtract {
+                pointer: "/a/b/1".into(),
+            },
+            Point { x: 160.0, y: 80.0 },
+            None,
+        );
+        let unmatched = workflow.add_node(
+            NodeKind::JsonExtract {
+                pointer: "/a/c".into(),
+            },
+            Point { x: 160.0, y: 160.0 },
+            None,
+        );
+        for target in [first, second, unmatched] {
+            workflow
+                .connect(source, PortId::Out, target, PortId::In)
+                .expect("extract");
+        }
+        let runner = run(workflow).await;
+        assert_eq!(
+            emitted_text(&runner, first, PortId::Out).as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            emitted_text(&runner, second, PortId::Out).as_deref(),
+            Some("2")
+        );
+        let failed = runner.node_run(unmatched).expect("unmatched");
+        assert_eq!(failed.status, NodeStatus::Failed);
+        assert!(
+            failed
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("did not match any value")),
+            "{:?}",
+            failed.diagnostics
+        );
+    }
+
+    #[tokio::test]
+    async fn file_write_round_trips_text_and_reports_the_written_path() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = root.path().join("reports").join("daily.txt");
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "line one\nline two", 0.0);
+        let write = workflow.add_node(
+            NodeKind::FileWrite {
+                path: target.clone(),
+            },
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let read = workflow.add_node(
+            NodeKind::FileRead {
+                path: target.clone(),
+                max_bytes: 1_024,
+            },
+            Point { x: 320.0, y: 0.0 },
+            None,
+        );
+        let sink = output(&mut workflow, 480.0);
+        workflow
+            .connect(source, PortId::Out, write, PortId::In)
+            .expect("write");
+        workflow
+            .connect(write, PortId::Out, read, PortId::In)
+            .expect("read");
+        workflow
+            .connect(read, PortId::Out, sink, PortId::In)
+            .expect("sink");
+        let runner = run_in(workflow, root.path()).await;
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("written file"),
+            "line one\nline two"
+        );
+        assert_eq!(
+            emitted_text(&runner, write, PortId::Out).as_deref(),
+            target.to_str()
+        );
+        assert_eq!(
+            emitted_text(&runner, read, PortId::Out).as_deref(),
+            Some("line one\nline two")
+        );
+        assert_eq!(received_text(&runner, sink), "line one\nline two");
+    }
+
+    #[tokio::test]
+    async fn environment_stage_reads_a_variable_and_fails_when_absent() {
+        let mut workflow = Workflow::default();
+        let present = workflow.add_node(
+            NodeKind::Env {
+                name: "PATH".into(),
+            },
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
+        let absent = workflow.add_node(
+            NodeKind::Env {
+                name: "FORSETI_DEFINITELY_ABSENT".into(),
+            },
+            Point { x: 0.0, y: 80.0 },
+            None,
+        );
+        let runner = run(workflow).await;
+        assert_eq!(
+            emitted_text(&runner, present, PortId::Out),
+            std::env::var("PATH").ok()
+        );
+        let failed = runner.node_run(absent).expect("absent");
+        assert_eq!(failed.status, NodeStatus::Failed);
+        assert!(
+            failed
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("FORSETI_DEFINITELY_ABSENT")),
+            "{:?}",
+            failed.diagnostics
+        );
+    }
+
+    #[tokio::test]
+    async fn http_request_routes_on_status_without_failing_the_node() {
+        let (base, requests) = spawn_test_server(&[(200, "pong"), (500, "boom")]);
+        let mut workflow = Workflow::default();
+        let accepted = workflow.add_node(
+            NodeKind::HttpRequest(HttpRequestDefinition {
+                url: format!("{base}/ok"),
+                ..HttpRequestDefinition::default()
+            }),
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
+        let rejected_route = workflow.add_node(
+            NodeKind::HttpRequest(HttpRequestDefinition {
+                url: format!("{base}/error"),
+                method: HttpMethod::Post,
+                headers: vec![HttpHeader {
+                    name: "X-Forseti".into(),
+                    value: "1".into(),
+                }],
+                body: "{\"run\":true}".into(),
+                timeout_secs: 20,
+            }),
+            Point { x: 0.0, y: 80.0 },
+            None,
+        );
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        assert_eq!(
+            runner.node_run(accepted).expect("accepted").status,
+            NodeStatus::Succeeded
+        );
+        assert_eq!(
+            emitted_text(&runner, accepted, PortId::True).as_deref(),
+            Some("pong")
+        );
+        assert_eq!(emitted_decision(&runner, accepted), Some(true));
+        let error_run = runner.node_run(rejected_route).expect("rejected route");
+        assert_eq!(error_run.status, NodeStatus::Succeeded);
+        assert_eq!(
+            emitted_text(&runner, rejected_route, PortId::False).as_deref(),
+            Some("boom")
+        );
+        assert_eq!(emitted_decision(&runner, rejected_route), Some(false));
+
+        let timeout = std::time::Duration::from_secs(10);
+        let get = requests.recv_timeout(timeout).expect("GET request");
+        assert_eq!(request_line(&get), "GET /ok HTTP/1.1");
+        let post = requests.recv_timeout(timeout).expect("POST request");
+        assert_eq!(request_line(&post), "POST /error HTTP/1.1");
+        let posted = post.to_lowercase();
+        assert!(posted.contains("x-forseti: 1"), "{post}");
+        assert!(post.ends_with("{\"run\":true}"), "{post}");
+    }
+
+    #[test]
+    fn agent_skills_are_inlined_into_the_system_prompt_in_order() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let file = root.path().join("alpha.md");
+        std::fs::write(&file, "alpha skill").expect("alpha skill");
+        let directory = root.path().join("beta");
+        std::fs::create_dir(&directory).expect("skill directory");
+        std::fs::write(directory.join("SKILL.md"), "beta skill").expect("beta skill");
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "hello", 0.0);
+        let agent = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                system_prompt: "base prompt".into(),
+                skills: vec![file.clone(), directory.clone()],
+                ..AgentDefinition::default()
+            }),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let sink = output(&mut workflow, 320.0);
+        workflow
+            .connect(source, PortId::Out, agent, PortId::In)
+            .expect("agent");
+        workflow
+            .connect(agent, PortId::Out, sink, PortId::In)
+            .expect("sink");
+        let runner = Runner::new(workflow, root.path().to_path_buf()).expect("runner");
+        let NodeKind::Agent(definition) = &runner.workflow().nodes[&agent].kind else {
+            panic!("expected the agent node to survive");
+        };
+        assert_eq!(
+            definition.system_prompt,
+            format!(
+                "base prompt\n\n## Skill: {}\n\nalpha skill\n\n## Skill: {}\n\nbeta skill",
+                file.display(),
+                directory.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_skill_fails_before_any_provider_call() {
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "hello", 0.0);
+        let agent = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                system_prompt: "base prompt".into(),
+                skills: vec![PathBuf::from("skills/missing.md")],
+                ..AgentDefinition::default()
+            }),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let sink = output(&mut workflow, 320.0);
+        workflow
+            .connect(source, PortId::Out, agent, PortId::In)
+            .expect("agent");
+        workflow
+            .connect(agent, PortId::Out, sink, PortId::In)
+            .expect("sink");
+        let error = Runner::new(workflow, std::env::current_dir().expect("cwd"))
+            .expect_err("a missing skill must not start a run");
+        assert!(
+            error.to_string().contains("could not read skill"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn human_gate_requires_answers_and_emits_the_response_json() {
+        let mut workflow = Workflow::default();
+        let input = workflow.add_node(NodeKind::AgentInput, Point { x: 0.0, y: 0.0 }, None);
+        let gate = workflow.add_node(
+            NodeKind::HumanGate {
+                instructions: "release the output".into(),
+                parameters: gate_parameters(),
+            },
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let sink = workflow.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
+        workflow
+            .connect(input, PortId::Out, gate, PortId::In)
+            .expect("input");
+        workflow
+            .connect(gate, PortId::Response, sink, PortId::In)
+            .expect("response");
+
+        let mut runner = Runner::new_callable(
+            workflow,
+            std::env::current_dir().expect("cwd"),
+            "release me".into(),
+        )
+        .expect("callable runner");
+        let services = services();
+        let mut blank_attempted = false;
+        loop {
+            match runner.next_step(&services) {
+                RunStep::Execute(execution) => {
+                    let id = execution.node_id;
+                    let result = execution.execute().await;
+                    runner.complete(id, result);
+                }
+                RunStep::WaitForHuman(pending) => {
+                    assert_eq!(pending.parameters, gate_parameters());
+                    if !blank_attempted {
+                        blank_attempted = true;
+                        assert!(
+                            !runner.resolve_human(
+                                pending.node_id,
+                                true,
+                                BTreeMap::from([("risk".to_owned(), "   ".to_owned())])
+                            ),
+                            "a blank required answer must not approve"
+                        );
+                        assert!(runner.pending_human.is_some());
+                    } else {
+                        assert!(runner.resolve_human(
+                            pending.node_id,
+                            true,
+                            BTreeMap::from([
+                                ("risk".to_owned(), "high".to_owned()),
+                                ("ignored".to_owned(), "discarded".to_owned()),
+                            ])
+                        ));
+                    }
+                }
+                RunStep::WaitForAgents(_) => panic!("unexpected durable group"),
+                RunStep::Finished(_) => break,
+            }
+        }
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        assert_eq!(
+            emitted_text(&runner, gate, PortId::Response).as_deref(),
+            Some(r#"{"note":"","risk":"high"}"#)
+        );
+        assert_eq!(
+            runner.agent_output().as_deref(),
+            Some(r#"{"note":"","risk":"high"}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_rejection_emits_no_response_and_keeps_pass_through() {
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "release me", 0.0);
+        let gate = workflow.add_node(
+            NodeKind::HumanGate {
+                instructions: "release the output".into(),
+                parameters: gate_parameters(),
+            },
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let approved = output(&mut workflow, 320.0);
+        let rejected = output(&mut workflow, 480.0);
+        let response = output(&mut workflow, 640.0);
+        workflow
+            .connect(source, PortId::Out, gate, PortId::In)
+            .expect("input");
+        workflow
+            .connect(gate, PortId::Approved, approved, PortId::In)
+            .expect("approved");
+        workflow
+            .connect(gate, PortId::Rejected, rejected, PortId::In)
+            .expect("rejected");
+        workflow
+            .connect(gate, PortId::Response, response, PortId::In)
+            .expect("response");
+
+        let runner = run_with(workflow, vec![(gate, false)]).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        let gate_run = runner.node_run(gate).expect("gate");
+        assert!(!gate_run.emitted.contains_key(&PortId::Response));
+        assert_eq!(gate_run.status, NodeStatus::Succeeded);
+        assert_eq!(
+            runner.node_run(rejected).expect("rejected").status,
+            NodeStatus::Succeeded
+        );
+        assert_eq!(received_text(&runner, rejected), "release me");
+        assert_eq!(
+            runner.node_run(approved).expect("approved").status,
+            NodeStatus::Skipped
+        );
+        assert_eq!(
+            runner.node_run(response).expect("response").status,
+            NodeStatus::Skipped
+        );
+    }
+
+    #[tokio::test]
+    async fn github_pr_actions_build_gh_arguments_and_route_nonzero_exits() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let recorded = ["create", "comment", "view", "failure"]
+            .iter()
+            .map(|name| root.path().join(format!("{name}-args.txt")))
+            .collect::<Vec<_>>();
+        let script = |record: &Path, exit: &str| {
+            format!(
+                "printf '%s' \"$*\" > '{}'{exit}",
+                record.display(),
+                exit = if exit.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{exit}")
+                }
+            )
+        };
+        let gh_create = fake_executable(
+            root.path(),
+            "gh-create",
+            &script(
+                &recorded[0],
+                "printf 'https://github.com/owner/repo/pull/1\\n'",
+            ),
+        );
+        let gh_comment = fake_executable(
+            root.path(),
+            "gh-comment",
+            &script(&recorded[1], "printf 'commented\\n'"),
+        );
+        let gh_view = fake_executable(
+            root.path(),
+            "gh-view",
+            &script(&recorded[2], "printf '{\"number\":17}\\n'"),
+        );
+        let gh_failure =
+            fake_executable(root.path(), "gh-failure", &script(&recorded[3], "exit 3"));
+
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "from-input", 0.0);
+        let create = workflow.add_node(
+            NodeKind::GithubPr(GithubPrDefinition {
+                action: GithubPrAction::Create,
+                gh_path: gh_create.display().to_string(),
+                repo: "owner/repo".into(),
+                title: "Title".into(),
+                draft: true,
+                ..GithubPrDefinition::default()
+            }),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let comment = workflow.add_node(
+            NodeKind::GithubPr(GithubPrDefinition {
+                action: GithubPrAction::Comment,
+                gh_path: gh_comment.display().to_string(),
+                repo: "owner/repo".into(),
+                reference: "17".into(),
+                ..GithubPrDefinition::default()
+            }),
+            Point { x: 160.0, y: 80.0 },
+            None,
+        );
+        let view = workflow.add_node(
+            NodeKind::GithubPr(GithubPrDefinition {
+                action: GithubPrAction::View,
+                gh_path: gh_view.display().to_string(),
+                repo: "owner/repo".into(),
+                reference: "17".into(),
+                ..GithubPrDefinition::default()
+            }),
+            Point { x: 160.0, y: 160.0 },
+            None,
+        );
+        let failure = workflow.add_node(
+            NodeKind::GithubPr(GithubPrDefinition {
+                action: GithubPrAction::View,
+                gh_path: gh_failure.display().to_string(),
+                ..GithubPrDefinition::default()
+            }),
+            Point { x: 160.0, y: 240.0 },
+            None,
+        );
+        for target in [create, comment, view, failure] {
+            workflow
+                .connect(source, PortId::Out, target, PortId::In)
+                .expect("gh stage");
+        }
+        let runner = run_in(workflow, root.path()).await;
+        assert_eq!(
+            runner.finish_status(),
+            RunStatus::Completed,
+            "a nonzero gh exit is a route, not a failed run"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&recorded[0]).expect("create arguments"),
+            "pr create --title Title --body from-input --repo owner/repo --draft"
+        );
+        assert_eq!(
+            emitted_text(&runner, create, PortId::True).as_deref(),
+            Some("https://github.com/owner/repo/pull/1\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&recorded[1]).expect("comment arguments"),
+            "pr comment 17 --body from-input --repo owner/repo"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&recorded[2]).expect("view arguments"),
+            "pr view 17 --json number,title,state,url,headRefName,baseRefName --repo owner/repo"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&recorded[3]).expect("failure arguments"),
+            "pr view --json number,title,state,url,headRefName,baseRefName"
+        );
+        assert_eq!(
+            runner.node_run(failure).expect("failure").status,
+            NodeStatus::Succeeded
+        );
+        assert_eq!(
+            emitted_text(&runner, failure, PortId::False).as_deref(),
+            Some("")
+        );
+        assert_eq!(emitted_decision(&runner, failure), Some(false));
+        assert!(
+            runner
+                .node_run(failure)
+                .expect("failure")
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("exited with 3")),
+            "{:?}",
+            runner.node_run(failure).expect("failure").diagnostics
+        );
+    }
+
+    #[tokio::test]
+    async fn jira_actions_use_rest_v3_with_adf_bodies_and_route_errors() {
+        fn jira(base: &str, action: JiraAction, project: &str, issue_key: &str) -> NodeKind {
+            NodeKind::JiraIssue(JiraIssueDefinition {
+                action,
+                base_url: base.into(),
+                email: "ops@example.test".into(),
+                token_env: "PATH".into(),
+                project: project.into(),
+                issue_key: issue_key.into(),
+                issue_type: "Task".into(),
+                summary: "Summary".into(),
+                description: String::new(),
+                timeout_secs: 20,
+            })
+        }
+
+        let (base, requests) = spawn_test_server(&[
+            (201, r#"{"key":"PROJ-2"}"#),
+            (200, r#"{"key":"PROJ-1"}"#),
+            (201, r#"{"id":"10001"}"#),
+            (400, r#"{"errorMessages":["bad request"]}"#),
+        ]);
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "from-input", 0.0);
+        let create = workflow.add_node(
+            jira(&base, JiraAction::Create, "PROJ", ""),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let get = workflow.add_node(
+            jira(&base, JiraAction::Get, "", "PROJ-1"),
+            Point { x: 160.0, y: 80.0 },
+            None,
+        );
+        let comment = workflow.add_node(
+            jira(&base, JiraAction::Comment, "", "PROJ-1"),
+            Point { x: 160.0, y: 160.0 },
+            None,
+        );
+        let failing = workflow.add_node(
+            jira(&base, JiraAction::Get, "", "PROJ-404"),
+            Point { x: 160.0, y: 240.0 },
+            None,
+        );
+        for target in [create, get, comment, failing] {
+            workflow
+                .connect(source, PortId::Out, target, PortId::In)
+                .expect("jira stage");
+        }
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+
+        let timeout = std::time::Duration::from_secs(10);
+        let created = requests.recv_timeout(timeout).expect("create request");
+        assert_eq!(request_line(&created), "POST /rest/api/3/issue HTTP/1.1");
+        assert!(
+            created.to_lowercase().contains("authorization: basic "),
+            "{created}"
+        );
+        let body = request_body(&created);
+        assert_eq!(body["fields"]["project"]["key"], "PROJ");
+        assert_eq!(body["fields"]["summary"], "Summary");
+        assert_eq!(body["fields"]["description"]["type"], "doc");
+        assert_eq!(
+            emitted_text(&runner, create, PortId::True).as_deref(),
+            Some(r#"{"key":"PROJ-2"}"#)
+        );
+
+        let fetched = requests.recv_timeout(timeout).expect("get request");
+        assert_eq!(
+            request_line(&fetched),
+            "GET /rest/api/3/issue/PROJ-1 HTTP/1.1"
+        );
+        assert_eq!(
+            emitted_text(&runner, get, PortId::True).as_deref(),
+            Some(r#"{"key":"PROJ-1"}"#)
+        );
+
+        let commented = requests.recv_timeout(timeout).expect("comment request");
+        assert_eq!(
+            request_line(&commented),
+            "POST /rest/api/3/issue/PROJ-1/comment HTTP/1.1"
+        );
+        let body = request_body(&commented);
+        assert_eq!(body["body"]["type"], "doc");
+        assert_eq!(
+            body["body"]["content"][0]["content"][0]["text"],
+            "from-input"
+        );
+        assert_eq!(
+            emitted_text(&runner, comment, PortId::True).as_deref(),
+            Some(r#"{"id":"10001"}"#)
+        );
+
+        let errored = requests.recv_timeout(timeout).expect("failing request");
+        assert_eq!(
+            request_line(&errored),
+            "GET /rest/api/3/issue/PROJ-404 HTTP/1.1"
+        );
+        assert_eq!(
+            runner.node_run(failing).expect("failing").status,
+            NodeStatus::Succeeded
+        );
+        assert_eq!(
+            emitted_text(&runner, failing, PortId::False).as_deref(),
+            Some(r#"{"errorMessages":["bad request"]}"#)
+        );
+        assert_eq!(emitted_decision(&runner, failing), Some(false));
     }
 }

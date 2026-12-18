@@ -12,7 +12,9 @@ const MODAL_WIDTH: f32 = 840.0;
 const MODAL_HEIGHT: f32 = 640.0;
 
 pub fn view(app: &Forseti) -> Element<'_, Message> {
-    let categories = ["Input", "Agent", "Tool", "Logic", "Control", "Output"];
+    let categories = [
+        "Input", "Agent", "Tool", "Logic", "Control", "Pipeline", "Output",
+    ];
     let mut filters = row![].spacing(style::SPACE_SM);
     filters = filters.push(filter_pill(
         "All",

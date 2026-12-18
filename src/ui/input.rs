@@ -43,7 +43,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     .width(Length::Fill);
 
     if let Some(pending) = app.visible_pending_human() {
-        content = content.push(human_gate(pending.1));
+        content = content.push(human_gate(app, pending.1));
     }
     for approval in &app.runtime_approvals {
         content = content.push(tool_approval(approval, app.selected_is_attached()));
@@ -206,7 +206,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     .into()
 }
 
-fn human_gate(pending: &PendingHuman) -> Element<'_, Message> {
+fn human_gate<'a>(app: &'a Forseti, pending: &'a PendingHuman) -> Element<'a, Message> {
     let mut incoming = row![].spacing(style::SPACE_SM).width(Length::Fill);
     for value in &pending.values {
         match value.value.as_ref() {
@@ -279,8 +279,47 @@ fn human_gate(pending: &PendingHuman) -> Element<'_, Message> {
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
+    let mut answers = column![].spacing(style::SPACE_SM).width(Length::Fill);
+    if !pending.parameters.is_empty() {
+        answers = answers.push(
+            text("ANSWERS")
+                .size(style::TEXT_OVERLINE)
+                .font(style::semibold())
+                .color(style::TEXT_MUTED),
+        );
+    }
+    for parameter in &pending.parameters {
+        let draft = app
+            .human_answers
+            .get(&pending.node_id)
+            .and_then(|drafts| drafts.get(&parameter.name))
+            .cloned()
+            .unwrap_or_default();
+        let prompt = if parameter.prompt.trim().is_empty() {
+            parameter.name.clone()
+        } else if parameter.required {
+            format!("{} *", parameter.prompt)
+        } else {
+            parameter.prompt.clone()
+        };
+        answers = answers.push(
+            column![
+                text(prompt)
+                    .size(style::TEXT_OVERLINE)
+                    .color(style::TEXT_MUTED),
+                style::field(&parameter.name, &draft)
+                    .width(Length::Fill)
+                    .on_input(move |value| {
+                        Message::SetHumanAnswer(pending.node_id, parameter.name.clone(), value)
+                    }),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+        );
+    }
+
     style::warning_panel(
-        column![header, incoming]
+        column![header, incoming, answers]
             .spacing(style::SPACE_MD)
             .width(Length::Fill),
     )
@@ -299,7 +338,8 @@ fn tool_approval<'a>(
         column![
             text(format!(
                 "Approval required · {} · {}",
-                approval.call.agent_id, approval.call.tool.name()
+                approval.call.agent_id,
+                approval.call.tool.name()
             ))
             .size(style::TEXT_BODY)
             .font(style::semibold())

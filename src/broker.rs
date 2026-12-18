@@ -240,14 +240,14 @@ impl Broker {
             crate::model::AgentTool::Command(command) => futures::future::Either::Left(
                 tool::execute_command(command, &call.arguments, &working_dir),
             ),
-            crate::model::AgentTool::Workflow(_) => futures::future::Either::Right(
-                crate::workflow_tool::execute(
+            crate::model::AgentTool::Workflow(_) => {
+                futures::future::Either::Right(crate::workflow_tool::execute(
                     self.store.clone(),
                     run.clone(),
                     call.clone(),
                     Arc::new(self.clone()),
-                ),
-            ),
+                ))
+            }
         });
         let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

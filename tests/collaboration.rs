@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use forseti::{
     broker::Broker,
@@ -355,6 +355,7 @@ async fn broker_denies_active_task_while_human_gate_is_pending() {
     let gate = workflow.add_node(
         NodeKind::HumanGate {
             instructions: "wait".into(),
+            parameters: Vec::new(),
         },
         Point { x: 160.0, y: 0.0 },
         None,
@@ -480,6 +481,7 @@ async fn human_gate_before_group_blocks_then_rejects_without_tasks() {
     let gate = workflow.add_node(
         NodeKind::HumanGate {
             instructions: "approve group?".into(),
+            parameters: Vec::new(),
         },
         Point { x: 160.0, y: 0.0 },
         None,
@@ -509,7 +511,10 @@ async fn human_gate_before_group_blocks_then_rejects_without_tasks() {
         RunLifecycle::Active
     );
     assert!(store.list_tasks(run_id).unwrap().is_empty());
-    runtime.resolve_human(run_id, gate, false).await.unwrap();
+    runtime
+        .resolve_human(run_id, gate, false, BTreeMap::new())
+        .await
+        .unwrap();
     assert!(store.list_tasks(run_id).unwrap().is_empty());
     assert_eq!(
         store.load_run(run_id).unwrap().lifecycle,

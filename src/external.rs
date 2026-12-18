@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::{
     dispatch::RunServices,
@@ -329,6 +334,7 @@ impl ExternalRuntime {
         run_id: RunId,
         node_id: NodeId,
         approved: bool,
+        answers: BTreeMap<String, String>,
     ) -> Result<PumpResult, ExternalError> {
         let run = self.store.load_run(run_id)?;
         let updated = self.store.update_run(run_id, run.revision, |run| {
@@ -336,7 +342,7 @@ impl ExternalRuntime {
                 .external_runner
                 .as_mut()
                 .ok_or_else(|| StoreError::Invalid("missing runner".into()))?;
-            if !runner.resolve_human(node_id, approved) {
+            if !runner.resolve_human(node_id, approved, answers.clone()) {
                 return Err(StoreError::Conflict);
             }
             Ok(())

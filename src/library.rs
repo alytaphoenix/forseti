@@ -314,7 +314,7 @@ fn validate_blueprint(blueprint: &NodeBlueprint) -> Result<(), String> {
                 .map_err(|error| format!("invalid conditional regex: {error}"))?;
             Ok(())
         }
-        _ => Ok(()),
+        kind => crate::stage::validate_kind(kind),
     }
 }
 
@@ -389,7 +389,7 @@ fn default_favorite_ids() -> Vec<TemplateId> {
 }
 
 pub fn builtin_templates() -> Vec<NodeTemplate> {
-    let entries: [(&str, &str, &str, NodeKind); 25] = [
+    let entries: [(&str, &str, &str, NodeKind); 34] = [
         (
             "builtin:chat",
             "Chat",
@@ -536,6 +536,7 @@ pub fn builtin_templates() -> Vec<NodeTemplate> {
             "Pause for explicit approval or rejection.",
             NodeKind::HumanGate {
                 instructions: String::new(),
+                parameters: Vec::new(),
             },
         ),
         (
@@ -582,6 +583,73 @@ pub fn builtin_templates() -> Vec<NodeTemplate> {
             "Expose a saved callable workflow to an agent.",
             NodeKind::WorkflowTool(crate::model::WorkflowToolDefinition::default()),
         ),
+        (
+            "builtin:code-stage",
+            "Code Stage",
+            "Run a program with received text on stdin; exit status routes the path.",
+            NodeKind::CodeStage(crate::model::CodeStageDefinition::default()),
+        ),
+        (
+            "builtin:file-read",
+            "File Read",
+            "Read a UTF-8 file into text.",
+            NodeKind::FileRead {
+                path: PathBuf::new(),
+                max_bytes: crate::model::DEFAULT_STAGE_MAX_BYTES,
+            },
+        ),
+        (
+            "builtin:file-check",
+            "File Check",
+            "Test a file and route on the result.",
+            NodeKind::FileCheck {
+                path: PathBuf::new(),
+                max_bytes: crate::model::DEFAULT_STAGE_MAX_BYTES,
+                predicate: crate::model::FilePredicate::default(),
+            },
+        ),
+        (
+            "builtin:http-request",
+            "HTTP Request",
+            "Call an HTTP endpoint; the status code routes the path.",
+            NodeKind::HttpRequest(crate::model::HttpRequestDefinition::default()),
+        ),
+        (
+            "builtin:json-extract",
+            "JSON Extract",
+            "Read one value out of received JSON with an RFC 6901 pointer.",
+            NodeKind::JsonExtract {
+                pointer: String::new(),
+            },
+        ),
+        (
+            "builtin:file-write",
+            "File Write",
+            "Write received text to a file atomically.",
+            NodeKind::FileWrite {
+                path: PathBuf::new(),
+            },
+        ),
+        (
+            "builtin:env",
+            "Environment Variable",
+            "Read an environment variable into text.",
+            NodeKind::Env {
+                name: String::new(),
+            },
+        ),
+        (
+            "builtin:github-pr",
+            "GitHub PR",
+            "Create, comment on, or view a pull request with the gh CLI.",
+            NodeKind::GithubPr(crate::model::GithubPrDefinition::default()),
+        ),
+        (
+            "builtin:jira-issue",
+            "Jira Issue",
+            "Create, read, or comment on a Jira issue.",
+            NodeKind::JiraIssue(crate::model::JiraIssueDefinition::default()),
+        ),
     ];
     entries
         .into_iter()
@@ -599,6 +667,31 @@ mod tests {
     use super::*;
     use crate::model::{AgentDefinition, CommandTool, WorkflowToolDefinition};
     use tempfile::TempDir;
+
+    #[test]
+    fn pipeline_stages_are_builtins_in_the_pipeline_category() {
+        let expected = [
+            ("builtin:code-stage", "Code Stage", "Pipeline"),
+            ("builtin:file-read", "File Read", "Input"),
+            ("builtin:file-check", "File Check", "Pipeline"),
+            ("builtin:http-request", "HTTP Request", "Pipeline"),
+            ("builtin:json-extract", "JSON Extract", "Pipeline"),
+            ("builtin:file-write", "File Write", "Pipeline"),
+            ("builtin:env", "Environment Variable", "Input"),
+            ("builtin:github-pr", "GitHub PR", "Pipeline"),
+            ("builtin:jira-issue", "Jira Issue", "Pipeline"),
+        ];
+        let catalog = builtin_templates();
+        for (id, name, category) in expected {
+            let template = catalog
+                .iter()
+                .find(|template| template.id.as_str() == id)
+                .unwrap_or_else(|| panic!("{id} is missing from the builtin catalog"));
+            assert_eq!(template.name, name);
+            assert_eq!(template.blueprint.kind.template_category(), category);
+            assert!(!template.description.is_empty());
+        }
+    }
 
     #[test]
     fn custom_agent_and_tool_round_trip_with_ordered_favorites() {

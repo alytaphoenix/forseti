@@ -586,7 +586,10 @@ async fn workflow_tool_listing_and_call_returns_agent_output() {
         .filter(|run| run.parent.is_some())
         .collect::<Vec<_>>();
     assert_eq!(children.len(), 1);
-    assert_eq!(children[0].lifecycle, forseti::store::RunLifecycle::Completed);
+    assert_eq!(
+        children[0].lifecycle,
+        forseti::store::RunLifecycle::Completed
+    );
     assert_eq!(children[0].parent.expect("parent link").run_id, run_id);
 
     let complete = client.complete(task_id, "done").await.unwrap();

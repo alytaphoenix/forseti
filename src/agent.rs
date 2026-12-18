@@ -1,4 +1,9 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::StreamExt;
@@ -17,7 +22,7 @@ use switchyard_translation::{decode_aggregated_response, encode_request};
 
 use crate::{
     dispatch::ToolDispatcher,
-    model::{AgentDefinition, AgentTool, NodeId, RunId, TaskId},
+    model::{AgentDefinition, AgentTool, NodeId, NodeKind, RunId, TaskId, Workflow},
     run::ReceivedValue,
     tool,
 };
@@ -25,6 +30,60 @@ use crate::{
 const MAX_TOOL_ROUNDS: usize = 8;
 const MAX_TOOL_CALLS: usize = 32;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Largest skill file that can be inlined into an agent system prompt.
+pub const MAX_SKILL_BYTES: usize = 262_144;
+
+/// Inline every agent node's configured skill files into its system prompt.
+/// Runners and run validation resolve skills on their own workflow copy, so the
+/// saved workflow keeps the configured paths and nothing is appended twice.
+pub fn resolve_skills(workflow: &mut Workflow, run_working_dir: &Path) -> Result<(), String> {
+    for node in workflow.nodes.values_mut() {
+        let NodeKind::Agent(definition) = &mut node.kind else {
+            continue;
+        };
+        if definition.skills.is_empty() {
+            continue;
+        }
+        let mut sections = Vec::new();
+        if !definition.system_prompt.trim().is_empty() {
+            sections.push(definition.system_prompt.clone());
+        }
+        for path in &definition.skills {
+            let resolved = skill_file(path, run_working_dir);
+            let contents = std::fs::read(&resolved)
+                .map_err(|error| format!("could not read skill {}: {error}", path.display()))?;
+            if contents.len() > MAX_SKILL_BYTES {
+                return Err(format!(
+                    "skill {} exceeds {MAX_SKILL_BYTES} bytes",
+                    path.display()
+                ));
+            }
+            let text = String::from_utf8(contents)
+                .map_err(|_| format!("skill {} is not UTF-8", path.display()))?;
+            if text.trim().is_empty() {
+                return Err(format!("skill {} is empty", path.display()));
+            }
+            sections.push(format!("## Skill: {}\n\n{}", path.display(), text));
+        }
+        definition.system_prompt = sections.join("\n\n");
+    }
+    Ok(())
+}
+
+/// A directory means `<dir>/SKILL.md`; a file is read as-is.
+fn skill_file(path: &Path, run_working_dir: &Path) -> PathBuf {
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        run_working_dir.join(path)
+    };
+    if resolved.is_dir() {
+        resolved.join("SKILL.md")
+    } else {
+        resolved
+    }
+}
 
 #[derive(Clone)]
 pub struct AgentRequest {
