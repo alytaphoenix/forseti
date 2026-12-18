@@ -1,15 +1,16 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use forseti::{
     broker::Broker,
     dispatch::RunServices,
-    external::ExternalRuntime,
+    external::{ExternalRuntime, PumpResult},
     model::{
-        AgentDefinition, AgentMode, AgentTool, BinaryValue, CommandTool, DefaultEffect, ImageValue,
-        NodeKind, Point, PortId, ReviewMode, ReviewRequirements, Value, Workflow, WorkflowPolicy,
-        WorkflowToolDefinition,
+        AgentDefinition, AgentMode, AgentTool, BinaryValue, CodeStageDefinition, CommandTool,
+        DefaultEffect, EndDefinition, ImageValue, NodeKind, Point, PortId, Rect, ReviewMode,
+        ReviewRequirements, SectionStatus, StartDefinition, StartValues, Value, Workflow,
+        WorkflowPolicy, WorkflowToolDefinition,
     },
-    run::{ReceivedValue, Runner},
+    run::{NodeStatus, ReceivedValue, Runner},
     store::{CallRecord, CallStatus, RunLifecycle, Store, WorkflowCallParent},
     task::{MessageAuthor, TaskMessage, TaskStage, now_ms},
 };
@@ -195,8 +196,16 @@ async fn stale_workflow_call_cancels_child_run() {
     let database = dir.path().join("state").join("runtime.redb");
     let child_path = dir.path().join("child.forseti.json");
     let mut child = Workflow::default();
-    let input = child.add_node(NodeKind::AgentInput, Point::default(), None);
-    let output = child.add_node(NodeKind::AgentOutput, Point { x: 200.0, y: 0.0 }, None);
+    let input = child.add_node(
+        NodeKind::Start(StartDefinition::default()),
+        Point::default(),
+        None,
+    );
+    let output = child.add_node(
+        NodeKind::End(EndDefinition::default()),
+        Point { x: 200.0, y: 0.0 },
+        None,
+    );
     child
         .connect(input, PortId::Out, output, PortId::In)
         .unwrap();
@@ -214,8 +223,15 @@ async fn stale_workflow_call_cancels_child_run() {
             .create_run(None, dir.path().to_path_buf(), Workflow::default(), None)
             .unwrap();
         run_id = run.id;
-        let child_runner =
-            Runner::new_callable(child.clone(), dir.path().to_path_buf(), "keep".into()).unwrap();
+        let child_runner = Runner::new_callable(
+            child.clone(),
+            dir.path().to_path_buf(),
+            StartValues {
+                text: Some("keep".to_owned()),
+                ..StartValues::default()
+            },
+        )
+        .unwrap();
         let child_run = store
             .create_workflow_run(
                 WorkflowCallParent {
@@ -264,5 +280,159 @@ async fn stale_workflow_call_cancels_child_run() {
     assert_eq!(
         store.load_run(child_run_id).unwrap().lifecycle,
         RunLifecycle::Cancelled
+    );
+}
+
+/// Sections are execution units that survive a crash: the persisted runner keeps
+/// the upstream section Complete, never replays its blocks, and leaves the
+/// downstream section untouched behind the approval that separates the two.
+#[tokio::test]
+async fn sectioned_run_recovers_without_repeating_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("state").join("runtime.redb");
+    let log = dir.path().join("blocks.log");
+    let marker = |text: &str| {
+        NodeKind::CodeStage(CodeStageDefinition {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!("printf '%s\\n' {text} >> '{}'", log.display()),
+            ],
+            ..CodeStageDefinition::default()
+        })
+    };
+    let lines = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let mut workflow = Workflow::default();
+    let intake = workflow.add_section(
+        "Intake",
+        Rect {
+            x: -40.0,
+            y: -40.0,
+            width: 560.0,
+            height: 220.0,
+        },
+    );
+    let publish = workflow.add_section(
+        "Publish",
+        Rect {
+            x: -40.0,
+            y: 300.0,
+            width: 560.0,
+            height: 220.0,
+        },
+    );
+    let draft = workflow.add_node(marker("draft"), Point::default(), None);
+    let review = workflow.add_node(marker("review"), Point { x: 240.0, y: 0.0 }, None);
+    let approval = workflow.add_node(
+        NodeKind::HumanGate {
+            instructions: "release publish".into(),
+            parameters: Vec::new(),
+        },
+        Point { x: 240.0, y: 150.0 },
+        None,
+    );
+    let ship = workflow.add_node(marker("ship"), Point { x: 240.0, y: 340.0 }, None);
+    workflow
+        .connect(draft, PortId::Out, review, PortId::In)
+        .unwrap();
+    workflow
+        .connect(review, PortId::Out, approval, PortId::In)
+        .unwrap();
+    workflow
+        .connect(review, PortId::Out, ship, PortId::In)
+        .unwrap();
+    workflow
+        .connect(approval, PortId::Approved, ship, PortId::In)
+        .unwrap();
+    assert_eq!(workflow.section_members(intake), vec![draft, review]);
+    assert_eq!(workflow.section_members(publish), vec![ship]);
+    assert_eq!(
+        workflow.section_of(approval),
+        None,
+        "the approval between the frames belongs to neither"
+    );
+
+    let run_id;
+    {
+        let store = Store::open(&database).unwrap();
+        let runner = Runner::new(workflow.clone(), dir.path().to_path_buf()).unwrap();
+        let run = store
+            .create_run(None, dir.path().to_path_buf(), workflow, Some(runner))
+            .unwrap();
+        run_id = run.id;
+        let runtime = ExternalRuntime::new(
+            store.clone(),
+            RunServices {
+                run_id,
+                dispatcher: Arc::new(Broker::new(store.clone())),
+            },
+        );
+        assert_eq!(
+            runtime.pump(run_id).await.unwrap(),
+            PumpResult::WaitingForHuman,
+            "the run stops after Intake, before Publish"
+        );
+        let runner = store
+            .load_run(run_id)
+            .unwrap()
+            .external_runner
+            .expect("persisted runner");
+        assert_eq!(runner.section_status(intake), SectionStatus::Complete);
+        assert_eq!(
+            runner.section_status(publish),
+            SectionStatus::Pending,
+            "Publish has not started while the approval waits"
+        );
+        assert_eq!(runner.node_run(ship).unwrap().status, NodeStatus::Pending);
+        assert_eq!(lines(), vec!["draft", "review"]);
+    }
+
+    // Crash and restore: the reloaded runner must not replay Intake.
+    let store = Store::open(&database).unwrap();
+    let runtime = ExternalRuntime::new(
+        store.clone(),
+        RunServices {
+            run_id,
+            dispatcher: Arc::new(Broker::new(store.clone())),
+        },
+    );
+    runtime.recover(run_id).unwrap();
+    let runner = store
+        .load_run(run_id)
+        .unwrap()
+        .external_runner
+        .expect("recovered runner");
+    assert_eq!(
+        runner.section_status(intake),
+        SectionStatus::Complete,
+        "section unit order survived the round trip"
+    );
+    assert_eq!(runner.section_status(publish), SectionStatus::Pending);
+    runtime
+        .resolve_human(run_id, approval, true, BTreeMap::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.load_run(run_id).unwrap().lifecycle,
+        RunLifecycle::Completed
+    );
+    let runner = store
+        .load_run(run_id)
+        .unwrap()
+        .external_runner
+        .expect("finished runner");
+    assert_eq!(runner.section_status(intake), SectionStatus::Complete);
+    assert_eq!(runner.section_status(publish), SectionStatus::Complete);
+    assert_eq!(
+        lines(),
+        vec!["draft", "review", "ship"],
+        "each block ran exactly once, upstream section before downstream"
     );
 }

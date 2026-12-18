@@ -477,6 +477,28 @@ pub fn scrollable_direction() -> scrollable::Direction {
 
 // ------------------------------------------------------------------ colors ---
 
+/// A section inherits its colour from the blocks inside it: the frame is the
+/// unit a person thinks about while a run is in flight.
+pub fn section_status_color(status: crate::model::SectionStatus) -> Color {
+    match status {
+        crate::model::SectionStatus::Pending => NEUTRAL,
+        crate::model::SectionStatus::Running => PRIMARY,
+        crate::model::SectionStatus::Complete => SUCCESS,
+        crate::model::SectionStatus::Failed => ERROR,
+        crate::model::SectionStatus::Skipped => TEXT_DIM,
+    }
+}
+
+pub fn section_status_label(status: crate::model::SectionStatus) -> &'static str {
+    match status {
+        crate::model::SectionStatus::Pending => "Pending",
+        crate::model::SectionStatus::Running => "Running",
+        crate::model::SectionStatus::Complete => "Complete",
+        crate::model::SectionStatus::Failed => "Failed",
+        crate::model::SectionStatus::Skipped => "Skipped",
+    }
+}
+
 /// Accent color for a template category (`Input`, `Agent`, `Tool`, `Logic`,
 /// `Control`, `Output`).
 pub fn kind_color(category: &str) -> Color {

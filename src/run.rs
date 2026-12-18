@@ -10,9 +10,10 @@ use crate::{
     agent::{self, AgentRequest},
     dispatch::{RunServices, ToolDispatcher},
     model::{
-        AgentMode, AgentTool, DataType, GroupFlow, GroupId, HumanGateParameter, NodeId, NodeKind,
-        PortId, ReviewRequirements, RunId, StartPolicy, TaskId, Value as GraphValue, Workflow,
-        WorkflowError,
+        AgentMode, AgentTool, DataType, EndTarget, GroupFlow, GroupId, HumanGateParameter,
+        MAX_START_INPUT_BYTES, NodeId, NodeKind, PortId, ReviewRequirements, RunId, SectionId,
+        SectionStatus, StartDefinition, StartInput, StartInputKind, StartPolicy, StartSource,
+        StartValues, TaskId, Value as GraphValue, Workflow, WorkflowError,
     },
     tool,
 };
@@ -119,7 +120,7 @@ pub struct NodeExecution {
     pub kind: NodeKind,
     pub received: Vec<ReceivedValue>,
     pub tools: Vec<AgentTool>,
-    pub agent_input: Option<String>,
+    pub start_values: StartValues,
     pub run_working_dir: PathBuf,
     pub connected_tool_failures: Vec<String>,
     pub run_id: RunId,
@@ -135,7 +136,7 @@ impl std::fmt::Debug for NodeExecution {
             .field("kind", &self.kind)
             .field("received", &self.received)
             .field("tools", &self.tools)
-            .field("agent_input", &self.agent_input)
+            .field("start_values", &self.start_values)
             .field("run_working_dir", &self.run_working_dir)
             .field("connected_tool_failures", &self.connected_tool_failures)
             .field("run_id", &self.run_id)
@@ -187,15 +188,18 @@ impl NodeExecution {
                 Ok(()) => Ok(NodeOutput::empty()),
                 Err(message) => Err(NodeFailure::new(message)),
             },
-            NodeKind::AgentInput => match self.agent_input.clone() {
-                Some(text) => Ok(one_text(text)),
-                None => Err(NodeFailure::new(
-                    "In From Agent requires a workflow invocation input",
-                )),
-            },
-            NodeKind::AgentOutput => {
-                validate_output(self.received.iter(), "Agent", &[DataType::Text])
-                    .map(|()| NodeOutput::empty())
+            NodeKind::Start(definition) => emit_start_values(&definition, &self.start_values),
+            NodeKind::End(definition) => {
+                validate_output(self.received.iter(), "End", &[DataType::Text])?;
+                Ok(NodeOutput {
+                    diagnostics: vec![match definition.target {
+                        EndTarget::ExternalAgent => {
+                            "result returned to the agent that called this workflow".to_owned()
+                        }
+                        EndTarget::Chat => "reply posted to the conversation".to_owned(),
+                    }],
+                    ..NodeOutput::empty()
+                })
             }
             NodeKind::WorkflowTool(definition) => {
                 if let Err(message) = tool::validate_agent_tool(&AgentTool::Workflow(
@@ -363,52 +367,53 @@ pub struct Runner {
     pending_agents: Option<PendingAgentGroup>,
     run_working_dir: PathBuf,
     cancelled: bool,
+    /// Values the run's Start part receives; empty for workflows without one.
     #[serde(default)]
-    callable_input: Option<String>,
+    start_values: StartValues,
 }
 
 impl Runner {
     pub fn new(workflow: Workflow, run_working_dir: PathBuf) -> Result<Self, WorkflowError> {
+        Self::new_with_inputs(workflow, run_working_dir, StartValues::default())
+    }
+
+    /// Entry for everything the app starts itself: a Start addressed to an
+    /// external agent only ever runs through the Workflow Tool.
+    pub fn new_with_inputs(
+        workflow: Workflow,
+        run_working_dir: PathBuf,
+        start_values: StartValues,
+    ) -> Result<Self, WorkflowError> {
         workflow.validate()?;
         if workflow
             .nodes
             .values()
-            .any(|node| matches!(node.kind, NodeKind::AgentInput | NodeKind::AgentOutput))
+            .any(|node| matches!(&node.kind, NodeKind::Start(definition) if definition.source == StartSource::ExternalAgent))
         {
             return Err(WorkflowError::Invalid(
-                "agent-boundary workflows must be invoked through a Workflow Tool".into(),
+                "workflows started by an external agent must be invoked through a Workflow Tool"
+                    .into(),
             ));
         }
-        let mut workflow = workflow;
-        agent::resolve_skills(&mut workflow, &run_working_dir).map_err(WorkflowError::Invalid)?;
-        let order = workflow.topological_order()?;
-        let runs = workflow
-            .nodes
-            .keys()
-            .map(|id| (*id, NodeRun::default()))
-            .collect();
-        Ok(Self {
-            workflow,
-            order,
-            cursor: 0,
-            runs,
-            pending_human: None,
-            pending_agents: None,
-            run_working_dir,
-            cancelled: false,
-            callable_input: None,
-        })
+        Self::build(workflow, run_working_dir, start_values)
     }
 
     pub fn new_callable(
         workflow: Workflow,
         run_working_dir: PathBuf,
-        input: String,
+        start_values: StartValues,
     ) -> Result<Self, WorkflowError> {
         validate_callable(&workflow)?;
-        let mut workflow = workflow;
+        Self::build(workflow, run_working_dir, start_values)
+    }
+
+    fn build(
+        mut workflow: Workflow,
+        run_working_dir: PathBuf,
+        start_values: StartValues,
+    ) -> Result<Self, WorkflowError> {
         agent::resolve_skills(&mut workflow, &run_working_dir).map_err(WorkflowError::Invalid)?;
-        let order = workflow.topological_order()?;
+        let order = workflow.section_aware_order()?;
         let runs = workflow
             .nodes
             .keys()
@@ -423,18 +428,50 @@ impl Runner {
             pending_agents: None,
             run_working_dir,
             cancelled: false,
-            callable_input: Some(input),
+            start_values,
         })
     }
 
+    pub fn start_values(&self) -> &StartValues {
+        &self.start_values
+    }
+
+    /// The text an external-agent End received, for the calling agent.
     pub fn agent_output(&self) -> Option<String> {
-        let node_id = self
-            .workflow
+        let node_id = self.boundary_end(EndTarget::ExternalAgent)?;
+        let texts = self.received_texts(node_id)?;
+        Some(texts.join("\n"))
+    }
+
+    /// Text each chat End received, with the node that received it, so a finished
+    /// run can answer the conversation it was started from.
+    pub fn chat_replies(&self) -> Vec<(NodeId, String)> {
+        self.workflow
             .nodes
             .iter()
-            .find(|(_, node)| matches!(node.kind, NodeKind::AgentOutput))
-            .map(|(id, _)| *id)?;
-        let run = self.runs.get(&node_id)?;
+            .filter(|(_, node)| {
+                matches!(&node.kind, NodeKind::End(definition) if definition.target == EndTarget::Chat)
+            })
+            .filter_map(|(id, _)| {
+                let texts = self.received_texts(*id)?;
+                Some((*id, texts.join("\n")))
+            })
+            .collect()
+    }
+
+    fn boundary_end(&self, target: EndTarget) -> Option<NodeId> {
+        self.workflow
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                matches!(&node.kind, NodeKind::End(definition) if definition.target == target)
+            })
+            .map(|(id, _)| *id)
+    }
+
+    /// Text the End block received, once it has finished successfully.
+    fn received_texts(&self, id: NodeId) -> Option<Vec<&str>> {
+        let run = self.runs.get(&id)?;
         if run.status != NodeStatus::Succeeded {
             return None;
         }
@@ -446,10 +483,41 @@ impl Runner {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if texts.is_empty() {
-            return None;
+        (!texts.is_empty()).then_some(texts)
+    }
+
+    /// Derived progress of one section, for the canvas frame, outline and Activity.
+    pub fn section_status(&self, id: SectionId) -> SectionStatus {
+        let members = self.workflow.section_members(id);
+        if members.is_empty() {
+            return SectionStatus::Pending;
         }
-        Some(texts.join("\n"))
+        let statuses = members
+            .iter()
+            .filter_map(|member| self.runs.get(member))
+            .map(|run| run.status)
+            .collect::<Vec<_>>();
+        if statuses
+            .iter()
+            .any(|status| matches!(status, NodeStatus::Running | NodeStatus::Waiting))
+        {
+            return SectionStatus::Running;
+        }
+        if statuses.contains(&NodeStatus::Failed) {
+            return SectionStatus::Failed;
+        }
+        if statuses.iter().all(|status| *status == NodeStatus::Skipped) {
+            return SectionStatus::Skipped;
+        }
+        if statuses.iter().all(|status| {
+            matches!(
+                status,
+                NodeStatus::Succeeded | NodeStatus::Skipped | NodeStatus::Failed
+            )
+        }) {
+            return SectionStatus::Complete;
+        }
+        SectionStatus::Pending
     }
 
     pub fn pending_agents(&self) -> Option<&PendingAgentGroup> {
@@ -617,16 +685,12 @@ impl Runner {
                 NodeKind::Agent(definition) => definition.agent_id.clone(),
                 _ => "default".to_owned(),
             };
-            let agent_input = match &node.kind {
-                NodeKind::AgentInput => self.callable_input.clone(),
-                _ => None,
-            };
             return RunStep::Execute(NodeExecution {
                 node_id: id,
                 kind: node.kind,
                 received,
                 tools,
-                agent_input,
+                start_values: self.start_values.clone(),
                 run_working_dir: self.run_working_dir.clone(),
                 connected_tool_failures,
                 run_id: services.run_id,
@@ -962,24 +1026,105 @@ fn normalize_gate_answers(
         .collect()
 }
 
+/// A workflow an external agent can invoke: validation already guarantees exactly
+/// one Start and one End on the same channel, so a chat Start is not callable.
 pub fn validate_callable(workflow: &Workflow) -> Result<(), WorkflowError> {
     workflow.validate()?;
-    let inputs = workflow
+    if !workflow
         .nodes
         .values()
-        .filter(|node| matches!(node.kind, NodeKind::AgentInput))
-        .count();
-    let outputs = workflow
-        .nodes
-        .values()
-        .filter(|node| matches!(node.kind, NodeKind::AgentOutput))
-        .count();
-    if inputs != 1 || outputs != 1 {
+        .any(|node| matches!(&node.kind, NodeKind::Start(definition) if definition.source == StartSource::ExternalAgent))
+    {
         return Err(WorkflowError::Invalid(
-            "callable workflows require exactly one In From Agent and one Out To Agent".into(),
+            "callable workflows require a Start addressed to an external agent".into(),
         ));
     }
     Ok(())
+}
+
+/// Emit one port per declared Start input. Absent optional inputs emit nothing,
+/// which is how the runner already releases downstream blocks.
+fn emit_start_values(
+    definition: &StartDefinition,
+    values: &StartValues,
+) -> Result<NodeOutput, NodeFailure> {
+    let mut emitted: BTreeMap<PortId, Vec<Arc<GraphValue>>> = BTreeMap::new();
+    for input in &definition.inputs {
+        match start_input_value(input, values) {
+            Ok(Some(value)) => {
+                emitted.insert(input.kind.port(), vec![value]);
+            }
+            Ok(None) if input.required => {
+                return Err(NodeFailure::new(format!(
+                    "Start requires the {} input",
+                    input.name
+                )));
+            }
+            Ok(None) => {}
+            Err(message) => return Err(NodeFailure::new(message)),
+        }
+    }
+    if emitted.is_empty() {
+        return Err(NodeFailure::new(format!(
+            "Start received no input; it expects {}",
+            definition
+                .inputs
+                .iter()
+                .map(|input| format!("{} ({})", input.name, input.kind.label()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok(NodeOutput {
+        emitted,
+        ..NodeOutput::empty()
+    })
+}
+
+fn start_input_value(
+    input: &StartInput,
+    values: &StartValues,
+) -> Result<Option<Arc<GraphValue>>, String> {
+    let path = match input.kind {
+        StartInputKind::Text => {
+            return Ok(values
+                .text
+                .clone()
+                .filter(|text| !text.is_empty())
+                .map(|text| Arc::new(GraphValue::Text(text))));
+        }
+        StartInputKind::Json => {
+            return Ok(values
+                .json
+                .clone()
+                .filter(|json| !json.is_null())
+                .map(|json| Arc::new(GraphValue::Text(json.to_string()))));
+        }
+        StartInputKind::File => values.file.as_ref(),
+        StartInputKind::Image => values.image.as_ref(),
+    };
+    let Some(path) = path else { return Ok(None) };
+    if input.kind == StartInputKind::Image {
+        return load_image(path).map(|value| Some(Arc::new(GraphValue::Image(value))));
+    }
+    let size = std::fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    if size > MAX_START_INPUT_BYTES {
+        return Err(format!(
+            "{} is over the {} MiB Start input limit",
+            path.display(),
+            MAX_START_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    Ok(Some(Arc::new(GraphValue::File(
+        crate::model::BinaryValue {
+            path: path.clone(),
+            bytes: Arc::new(bytes),
+        },
+    ))))
 }
 
 fn one(value: Arc<GraphValue>, port: PortId) -> NodeOutput {
@@ -1194,9 +1339,9 @@ mod tests {
     use crate::{
         dispatch::ToolInvocation,
         model::{
-            AgentDefinition, CodeStageDefinition, FilePredicate, GithubPrAction,
+            AgentDefinition, CodeStageDefinition, EndDefinition, FilePredicate, GithubPrAction,
             GithubPrDefinition, HttpHeader, HttpMethod, HttpRequestDefinition, HumanGateParameter,
-            JiraAction, JiraIssueDefinition, LogicOperation, Point, Predicate,
+            JiraAction, JiraIssueDefinition, LogicOperation, Point, Predicate, Rect,
         },
     };
 
@@ -1457,7 +1602,11 @@ mod tests {
 
     fn callable_workflow() -> Workflow {
         let mut workflow = Workflow::default();
-        let input = workflow.add_node(NodeKind::AgentInput, Point { x: 0.0, y: 0.0 }, None);
+        let input = workflow.add_node(
+            NodeKind::Start(StartDefinition::default()),
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
         let conditional = workflow.add_node(
             NodeKind::Conditional {
                 predicate: Predicate::Contains("keep".into()),
@@ -1473,7 +1622,11 @@ mod tests {
             Point { x: 320.0, y: 0.0 },
             None,
         );
-        let output = workflow.add_node(NodeKind::AgentOutput, Point { x: 480.0, y: 0.0 }, None);
+        let output = workflow.add_node(
+            NodeKind::End(EndDefinition::default()),
+            Point { x: 480.0, y: 0.0 },
+            None,
+        );
         workflow
             .connect(input, PortId::Out, conditional, PortId::In)
             .expect("connect input");
@@ -1486,11 +1639,18 @@ mod tests {
         workflow
     }
 
+    fn text_start_values(input: &str) -> StartValues {
+        StartValues {
+            text: Some(input.to_owned()),
+            ..StartValues::default()
+        }
+    }
+
     async fn run_callable(workflow: Workflow, input: &str) -> Runner {
         let mut runner = Runner::new_callable(
             workflow,
             std::env::current_dir().expect("cwd"),
-            input.to_owned(),
+            text_start_values(input),
         )
         .expect("callable runner");
         let services = services();
@@ -1522,12 +1682,10 @@ mod tests {
         assert_eq!(skipped.agent_output(), None);
 
         let error = Runner::new(callable_workflow(), std::env::current_dir().expect("cwd"))
-            .expect_err("boundary workflow must not start embedded");
-        assert!(
-            error
-                .to_string()
-                .contains("agent-boundary workflows must be invoked through a Workflow Tool")
-        );
+            .expect_err("an external Start must not start embedded");
+        assert!(error.to_string().contains(
+            "workflows started by an external agent must be invoked through a Workflow Tool"
+        ));
 
         let mut plain = Workflow::default();
         let source = chat(&mut plain, "plain", 0.0);
@@ -1535,13 +1693,326 @@ mod tests {
         plain
             .connect(source, PortId::Out, sink, PortId::In)
             .expect("connect");
-        let error = Runner::new_callable(plain, std::env::current_dir().expect("cwd"), "x".into())
-            .expect_err("plain workflow is not callable");
+        let error = Runner::new_callable(
+            plain,
+            std::env::current_dir().expect("cwd"),
+            text_start_values("x"),
+        )
+        .expect_err("plain workflow is not callable");
         assert!(
             error
                 .to_string()
-                .contains("callable workflows require exactly one In From Agent")
+                .contains("callable workflows require a Start addressed to an external agent")
         );
+    }
+
+    #[test]
+    fn start_declares_one_value_per_input_and_reads_paths() {
+        let dir = std::env::temp_dir().join(format!("forseti-start-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let document = dir.join("doc.txt");
+        std::fs::write(&document, "body").expect("write document");
+        let definition = StartDefinition {
+            source: StartSource::Chat,
+            inputs: vec![
+                StartInput {
+                    kind: StartInputKind::Text,
+                    name: "note".to_owned(),
+                    required: true,
+                },
+                StartInput {
+                    kind: StartInputKind::File,
+                    name: "doc".to_owned(),
+                    required: true,
+                },
+                StartInput {
+                    kind: StartInputKind::Json,
+                    name: "meta".to_owned(),
+                    required: false,
+                },
+                StartInput {
+                    kind: StartInputKind::Image,
+                    name: "shot".to_owned(),
+                    required: false,
+                },
+            ],
+        };
+
+        let output = emit_start_values(
+            &definition,
+            &StartValues {
+                text: Some("hello".to_owned()),
+                file: Some(document.clone()),
+                image: None,
+                json: Some(serde_json::json!({"a": 1})),
+            },
+        )
+        .expect("start emits");
+        assert_eq!(
+            output
+                .emitted
+                .iter()
+                .map(|(port, values)| (*port, values[0].data_type()))
+                .collect::<Vec<_>>(),
+            vec![
+                (PortId::Out, DataType::Text),
+                (PortId::File, DataType::File),
+                (PortId::Data, DataType::Text),
+            ],
+            "an absent optional image emits nothing"
+        );
+        assert!(
+            matches!(output.emitted[&PortId::Out][0].as_ref(), GraphValue::Text(text) if text == "hello")
+        );
+        assert!(
+            matches!(output.emitted[&PortId::Data][0].as_ref(), GraphValue::Text(text) if text == "{\"a\":1}"),
+            "structured JSON travels as text"
+        );
+        assert!(
+            matches!(output.emitted[&PortId::File][0].as_ref(), GraphValue::File(read) if read.path == document && read.bytes.as_slice() == b"body")
+        );
+
+        let error = emit_start_values(
+            &definition,
+            &StartValues {
+                text: Some("only text".to_owned()),
+                ..StartValues::default()
+            },
+        )
+        .expect_err("a required file input is missing");
+        assert_eq!(error.message, "Start requires the doc input");
+
+        let optional_only = StartDefinition {
+            source: StartSource::Chat,
+            inputs: vec![StartInput {
+                kind: StartInputKind::File,
+                name: "doc".to_owned(),
+                required: false,
+            }],
+        };
+        let error = emit_start_values(&optional_only, &StartValues::default())
+            .expect_err("no input at all");
+        assert!(
+            error.message.contains("Start received no input")
+                && error.message.contains("doc (File)"),
+            "{error}"
+        );
+
+        let huge = dir.join("huge.txt");
+        std::fs::write(&huge, vec![b'x'; MAX_START_INPUT_BYTES as usize + 1]).expect("write huge");
+        let error = start_input_value(
+            &StartInput {
+                kind: StartInputKind::File,
+                name: "doc".to_owned(),
+                required: true,
+            },
+            &StartValues {
+                file: Some(huge),
+                ..StartValues::default()
+            },
+        )
+        .expect_err("oversized input");
+        assert!(
+            error.contains("over the 16 MiB Start input limit"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(&dir).expect("clean scratch dir");
+    }
+
+    #[test]
+    fn sections_are_scheduled_as_units() {
+        let mut workflow = Workflow::default();
+        let draft = workflow.add_section(
+            "Draft",
+            Rect {
+                x: -100.0,
+                y: -200.0,
+                width: 600.0,
+                height: 400.0,
+            },
+        );
+        let review = workflow.add_section(
+            "Review",
+            Rect {
+                x: 700.0,
+                y: -200.0,
+                width: 600.0,
+                height: 400.0,
+            },
+        );
+        let intro = workflow.add_node(
+            NodeKind::Chat {
+                text: "intro".into(),
+            },
+            Point { x: 0.0, y: 0.0 },
+            Some("Intro"),
+        );
+        let reviewer = workflow.add_node(
+            NodeKind::TextOutput,
+            Point { x: 720.0, y: 0.0 },
+            Some("Review note"),
+        );
+        let wrap = workflow.add_node(
+            NodeKind::Chat {
+                text: "wrap".into(),
+            },
+            Point { x: 320.0, y: 0.0 },
+            Some("Wrap"),
+        );
+        workflow
+            .connect(intro, PortId::Out, reviewer, PortId::In)
+            .expect("connect");
+        workflow.validate().expect("sections validate");
+        assert_eq!(
+            workflow.topological_order().expect("plain order"),
+            vec![intro, reviewer, wrap],
+            "without sections the two frames interleave"
+        );
+
+        let runner = Runner::new(workflow, std::env::current_dir().expect("cwd")).expect("runner");
+        assert_eq!(
+            runner.order,
+            vec![intro, wrap, reviewer],
+            "the whole Draft section runs before Review starts"
+        );
+        assert_eq!(runner.section_status(draft), SectionStatus::Pending);
+        assert_eq!(runner.section_status(review), SectionStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_section_releases_the_section_it_feeds() {
+        let mut workflow = Workflow::default();
+        let gate_section = workflow.add_section(
+            "Screen",
+            Rect {
+                x: -100.0,
+                y: -200.0,
+                width: 700.0,
+                height: 400.0,
+            },
+        );
+        let publish = workflow.add_section(
+            "Publish",
+            Rect {
+                x: 800.0,
+                y: -200.0,
+                width: 400.0,
+                height: 400.0,
+            },
+        );
+        let source = workflow.add_node(
+            NodeKind::Chat {
+                text: "drop this".into(),
+            },
+            Point { x: -80.0, y: 0.0 },
+            Some("Source"),
+        );
+        let conditional = workflow.add_node(
+            NodeKind::Conditional {
+                predicate: Predicate::Contains("keep".into()),
+            },
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let held = workflow.add_node(
+            NodeKind::Conditional {
+                predicate: Predicate::Contains("never".into()),
+            },
+            Point { x: 400.0, y: 0.0 },
+            Some("Held"),
+        );
+        let sink = workflow.add_node(NodeKind::TextOutput, Point { x: 820.0, y: 0.0 }, None);
+        workflow
+            .connect(source, PortId::Out, conditional, PortId::In)
+            .expect("source");
+        workflow
+            .connect(conditional, PortId::True, held, PortId::In)
+            .expect("true");
+        workflow
+            .connect(held, PortId::True, sink, PortId::In)
+            .expect("publish");
+        let mut runner =
+            Runner::new(workflow, std::env::current_dir().expect("cwd")).expect("runner");
+        let services = services();
+        loop {
+            match runner.next_step(&services) {
+                RunStep::Execute(execution) => {
+                    let id = execution.node_id;
+                    let result = execution.execute().await;
+                    runner.complete(id, result);
+                }
+                RunStep::WaitForHuman(_) | RunStep::WaitForAgents(_) => {
+                    panic!("no gate in this workflow")
+                }
+                RunStep::Finished(status) => {
+                    assert_eq!(status, RunStatus::Completed, "skipping is not a failure");
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            runner.node_run(held).expect("held").status,
+            NodeStatus::Skipped
+        );
+        assert_eq!(
+            runner.section_status(gate_section),
+            SectionStatus::Complete,
+            "a section that ran with one skipped block still finished"
+        );
+        assert_eq!(
+            runner.section_status(publish),
+            SectionStatus::Skipped,
+            "a section whose blocks were all skipped is skipped, not stuck"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiting_gate_marks_its_section_running() {
+        let mut workflow = Workflow::default();
+        let section = workflow.add_section(
+            "Approval",
+            Rect {
+                x: -100.0,
+                y: -200.0,
+                width: 600.0,
+                height: 400.0,
+            },
+        );
+        let source = workflow.add_node(
+            NodeKind::Chat { text: "ask".into() },
+            Point { x: 0.0, y: 0.0 },
+            Some("Ask"),
+        );
+        let gate = workflow.add_node(
+            NodeKind::HumanGate {
+                instructions: "approve".into(),
+                parameters: Vec::new(),
+            },
+            Point { x: 320.0, y: 0.0 },
+            None,
+        );
+        workflow
+            .connect(source, PortId::Out, gate, PortId::In)
+            .expect("connect");
+        let mut runner =
+            Runner::new(workflow, std::env::current_dir().expect("cwd")).expect("runner");
+        let services = services();
+        loop {
+            match runner.next_step(&services) {
+                RunStep::Execute(execution) => {
+                    let id = execution.node_id;
+                    let result = execution.execute().await;
+                    runner.complete(id, result);
+                }
+                RunStep::WaitForHuman(pending) => {
+                    assert_eq!(runner.section_status(section), SectionStatus::Running);
+                    runner.resolve_human(pending.node_id, true, BTreeMap::new());
+                }
+                RunStep::WaitForAgents(_) => panic!("no durable group here"),
+                RunStep::Finished(_) => break,
+            }
+        }
+        assert_eq!(runner.section_status(section), SectionStatus::Complete);
     }
 
     #[tokio::test]
@@ -2004,7 +2475,11 @@ mod tests {
 
     fn router_fixture() -> RouterFixture {
         let mut workflow = Workflow::default();
-        let input = workflow.add_node(NodeKind::AgentInput, Point { x: 0.0, y: 0.0 }, None);
+        let input = workflow.add_node(
+            NodeKind::Start(StartDefinition::default()),
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
         let router = workflow.add_node(
             code_stage("/bin/sh", ROUTER_SCRIPT),
             Point { x: 160.0, y: 0.0 },
@@ -2020,7 +2495,11 @@ mod tests {
             Point { x: 320.0, y: 80.0 },
             None,
         );
-        let sink = workflow.add_node(NodeKind::AgentOutput, Point { x: 480.0, y: 0.0 }, None);
+        let sink = workflow.add_node(
+            NodeKind::End(EndDefinition::default()),
+            Point { x: 480.0, y: 0.0 },
+            None,
+        );
         workflow
             .connect(input, PortId::Out, router, PortId::In)
             .expect("input");
@@ -2558,7 +3037,11 @@ mod tests {
     #[tokio::test]
     async fn human_gate_requires_answers_and_emits_the_response_json() {
         let mut workflow = Workflow::default();
-        let input = workflow.add_node(NodeKind::AgentInput, Point { x: 0.0, y: 0.0 }, None);
+        let input = workflow.add_node(
+            NodeKind::Start(StartDefinition::default()),
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
         let gate = workflow.add_node(
             NodeKind::HumanGate {
                 instructions: "release the output".into(),
@@ -2567,7 +3050,11 @@ mod tests {
             Point { x: 160.0, y: 0.0 },
             None,
         );
-        let sink = workflow.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
+        let sink = workflow.add_node(
+            NodeKind::End(EndDefinition::default()),
+            Point { x: 320.0, y: 0.0 },
+            None,
+        );
         workflow
             .connect(input, PortId::Out, gate, PortId::In)
             .expect("input");
@@ -2578,7 +3065,7 @@ mod tests {
         let mut runner = Runner::new_callable(
             workflow,
             std::env::current_dir().expect("cwd"),
-            "release me".into(),
+            text_start_values("release me"),
         )
         .expect("callable runner");
         let services = services();

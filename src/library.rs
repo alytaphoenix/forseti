@@ -69,6 +69,8 @@ pub struct TemplateCatalog {
 
 impl TemplateCatalog {
     pub fn new(file: LibraryFile) -> Self {
+        let mut file = file;
+        migrate_favorite_ids(&mut file);
         Self {
             builtins: builtin_templates(),
             file,
@@ -377,15 +379,37 @@ fn allocate_id(file: &mut LibraryFile) -> Result<TemplateId, LibraryError> {
 fn default_favorite_ids() -> Vec<TemplateId> {
     [
         "builtin:chat",
-        "builtin:agent-input",
+        "builtin:start",
         "builtin:agent-auto",
         "builtin:tool-command",
         "builtin:output-text",
-        "builtin:agent-output",
+        "builtin:end",
     ]
     .into_iter()
     .map(TemplateId::new)
     .collect()
+}
+
+/// Libraries saved before Start and End pinned the boundary blocks by their old
+/// template ids.
+const LEGACY_BOUNDARY_TEMPLATES: [(&str, &str); 2] = [
+    ("builtin:agent-input", "builtin:start"),
+    ("builtin:agent-output", "builtin:end"),
+];
+
+fn migrate_favorite_ids(file: &mut LibraryFile) {
+    let mut seen = BTreeSet::new();
+    file.favorite_template_ids = file
+        .favorite_template_ids
+        .iter()
+        .map(|id| {
+            LEGACY_BOUNDARY_TEMPLATES
+                .into_iter()
+                .find(|(legacy, _)| *legacy == id.as_str())
+                .map_or_else(|| id.clone(), |(_, current)| TemplateId::new(current))
+        })
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
 }
 
 pub fn builtin_templates() -> Vec<NodeTemplate> {
@@ -566,16 +590,16 @@ pub fn builtin_templates() -> Vec<NodeTemplate> {
             NodeKind::MediaOutput,
         ),
         (
-            "builtin:agent-input",
-            "In From Agent",
-            "Receive text from the agent that invoked this workflow.",
-            NodeKind::AgentInput,
+            "builtin:start",
+            "Start",
+            "Choose the external agent or the chat, and declare the values it hands over.",
+            NodeKind::Start(crate::model::StartDefinition::default()),
         ),
         (
-            "builtin:agent-output",
-            "Out To Agent",
-            "Return text to the agent that invoked this workflow.",
-            NodeKind::AgentOutput,
+            "builtin:end",
+            "End",
+            "Return the finished text to the agent or the chat that started the run.",
+            NodeKind::End(crate::model::EndDefinition::default()),
         ),
         (
             "builtin:workflow-tool",
@@ -767,11 +791,11 @@ mod tests {
     }
 
     #[test]
-    fn agent_boundary_builtins_and_favorites() {
+    fn start_end_builtins_and_favorites() {
         let builtins = builtin_templates();
         for (id, name) in [
-            ("builtin:agent-input", "In From Agent"),
-            ("builtin:agent-output", "Out To Agent"),
+            ("builtin:start", "Start"),
+            ("builtin:end", "End"),
             ("builtin:workflow-tool", "Workflow Tool"),
         ] {
             assert!(
@@ -790,12 +814,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 "builtin:chat",
-                "builtin:agent-input",
+                "builtin:start",
                 "builtin:agent-auto",
                 "builtin:tool-command",
                 "builtin:output-text",
+                "builtin:end",
+            ]
+        );
+        let legacy = LibraryFile {
+            favorite_template_ids: [
+                "builtin:agent-input",
+                "builtin:start",
+                "builtin:agent-auto",
                 "builtin:agent-output",
             ]
+            .into_iter()
+            .map(TemplateId::new)
+            .collect(),
+            ..LibraryFile::default()
+        };
+        assert_eq!(
+            TemplateCatalog::new(legacy)
+                .favorites()
+                .iter()
+                .map(|template| template.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["builtin:start", "builtin:agent-auto", "builtin:end"],
+            "old favourite lists keep pointing at the parts that replaced them"
         );
         assert!(
             catalog

@@ -10,19 +10,29 @@ use iced::{
 
 use crate::{
     app::{Forseti, Message},
-    model::{DataType, Edge, NodeId, PortId, Viewport},
+    model::{DataType, Edge, NodeId, PortId, Rect, Section, SectionId, SectionStatus, Viewport},
     run::NodeStatus,
     ui::style,
 };
 
-pub const NODE_WIDTH: f32 = 224.0;
-pub const NODE_HEIGHT: f32 = 128.0;
+pub const NODE_WIDTH: f32 = crate::model::NODE_WIDTH;
+pub const NODE_HEIGHT: f32 = crate::model::NODE_HEIGHT;
 const HEADER_HEIGHT: f32 = 36.0;
 const ACCENT_HEIGHT: f32 = 4.0;
 const NODE_RADIUS: f32 = 12.0;
 const PORT_RADIUS: f32 = 6.0;
 const PORT_START: f32 = 64.0;
 const PORT_GAP: f32 = 22.0;
+/// Smallest frame a section can be resized to: two blocks side by side with room
+/// for their ports.
+const SECTION_MIN_WIDTH: f32 = 240.0;
+const SECTION_MIN_HEIGHT: f32 = 180.0;
+/// Corner grip that resizes a section frame.
+const SECTION_HANDLE: f32 = 12.0;
+/// Band above a frame's top-left corner that holds its name; clicking it selects
+/// the frame just like the frame body.
+const SECTION_LABEL_WIDTH: f32 = 220.0;
+const SECTION_LABEL_HEIGHT: f32 = 22.0;
 
 #[derive(Debug, Clone, Copy)]
 enum Drag {
@@ -30,10 +40,27 @@ enum Drag {
         id: NodeId,
         offset: Vector,
     },
+    Section {
+        id: SectionId,
+        offset: Vector,
+    },
+    SectionResize {
+        id: SectionId,
+        /// Distance from the grab to the frame's bottom-right corner, so the grip
+        /// stays under the cursor.
+        anchor: Vector,
+    },
     Pan {
         last_screen: Point,
         start_viewport: Viewport,
     },
+}
+
+/// Which part of a section frame the cursor is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionPart {
+    Resize,
+    Body,
 }
 
 pub struct CanvasState {
@@ -144,6 +171,21 @@ impl<'a> CanvasProgram<'a> {
             to_index,
         ))
     }
+
+    /// Section frames are the last thing a click can land on before empty canvas,
+    /// and the frame painted last (highest id) is the one that takes the hit.
+    fn section_at(&self, world: Point) -> Option<(&Section, SectionPart)> {
+        hit_section(self.app.workflow.sections.values().rev(), world)
+    }
+
+    /// Derived section state, only while a run is attached; `None` means the frame
+    /// is drawn with the idle palette.
+    fn section_status(&self, id: SectionId) -> Option<SectionStatus> {
+        self.app
+            .runner
+            .as_ref()
+            .map(|runner| runner.section_status(id))
+    }
 }
 
 impl Program<Message> for CanvasProgram<'_> {
@@ -169,6 +211,29 @@ impl Program<Message> for CanvasProgram<'_> {
                             };
                             return Some(
                                 canvas::Action::publish(Message::CanvasMoveNode(id, position))
+                                    .and_capture(),
+                            );
+                        }
+                        Drag::Section { id, offset } => {
+                            let position = crate::model::Point {
+                                x: world.x - offset.x,
+                                y: world.y - offset.y,
+                            };
+                            return Some(
+                                canvas::Action::publish(Message::CanvasMoveSection {
+                                    id,
+                                    position,
+                                })
+                                .and_capture(),
+                            );
+                        }
+                        Drag::SectionResize { id, anchor } => {
+                            let Some(section) = self.app.workflow.sections.get(&id) else {
+                                return Some(canvas::Action::request_redraw().and_capture());
+                            };
+                            let rect = resized(section.rect, world, anchor);
+                            return Some(
+                                canvas::Action::publish(Message::CanvasResizeSection { id, rect })
                                     .and_capture(),
                             );
                         }
@@ -230,6 +295,31 @@ impl Program<Message> for CanvasProgram<'_> {
                 if let Some(edge) = self.edge_at(world) {
                     return Some(
                         canvas::Action::publish(Message::CanvasSelectEdge(edge)).and_capture(),
+                    );
+                }
+                if let Some((section, part)) = self.section_at(world) {
+                    // A frame keeps its grip and selection while a run is attached,
+                    // but moving or resizing it is edit-time only.
+                    if !self.app.run_active() {
+                        let rect = section.rect;
+                        state.drag = Some(match part {
+                            SectionPart::Body => Drag::Section {
+                                id: section.id,
+                                offset: Vector::new(world.x - rect.x, world.y - rect.y),
+                            },
+                            SectionPart::Resize => Drag::SectionResize {
+                                id: section.id,
+                                anchor: Vector::new(
+                                    rect.x + rect.width - world.x,
+                                    rect.y + rect.height - world.y,
+                                ),
+                            },
+                        });
+                    }
+                    state.cache.clear();
+                    return Some(
+                        canvas::Action::publish(Message::CanvasSelectSection(section.id))
+                            .and_capture(),
                     );
                 }
                 state.drag = Some(Drag::Pan {
@@ -323,6 +413,48 @@ impl Program<Message> for CanvasProgram<'_> {
                 self.app.workflow.viewport.y,
             ));
             frame.scale(self.app.workflow.viewport.zoom);
+
+            for section in self.app.workflow.sections.values() {
+                let selected = self.app.selected_section == Some(section.id);
+                let (fill, border, border_width) =
+                    frame_paint(selected, self.section_status(section.id));
+                let origin = Point::new(section.rect.x, section.rect.y);
+                let size = Size::new(section.rect.width, section.rect.height);
+                let outline = Path::rectangle(origin, size);
+                frame.fill(&outline, fill);
+                frame.stroke(
+                    &outline,
+                    Stroke::default()
+                        .with_color(border)
+                        .with_width(border_width),
+                );
+                frame.fill(
+                    &Path::rectangle(
+                        Point::new(
+                            section.rect.x + section.rect.width - SECTION_HANDLE,
+                            section.rect.y + section.rect.height - SECTION_HANDLE,
+                        ),
+                        Size::new(SECTION_HANDLE, SECTION_HANDLE),
+                    ),
+                    border,
+                );
+                frame.fill_text(Text {
+                    content: section.name.clone(),
+                    position: Point::new(
+                        section.rect.x + 2.0,
+                        section.rect.y - SECTION_LABEL_HEIGHT + 3.0,
+                    ),
+                    color: if selected {
+                        style::TEXT
+                    } else {
+                        style::TEXT_MUTED
+                    },
+                    size: 13.0.into(),
+                    font: style::semibold(),
+                    max_width: SECTION_LABEL_WIDTH,
+                    ..Text::default()
+                });
+            }
 
             for edge in &self.app.workflow.edges {
                 let Some((from, from_index, to, to_index)) = self.edge_positions(edge) else {
@@ -498,6 +630,12 @@ impl Program<Message> for CanvasProgram<'_> {
                     mouse::Interaction::Crosshair
                 } else if self.node_at(world).is_some() {
                     mouse::Interaction::Pointer
+                } else if let Some((_, part)) = self.section_at(world) {
+                    match part {
+                        SectionPart::Resize => mouse::Interaction::ResizingDiagonallyDown,
+                        SectionPart::Body if self.app.run_active() => mouse::Interaction::Pointer,
+                        SectionPart::Body => mouse::Interaction::Move,
+                    }
                 } else {
                     mouse::Interaction::Grab
                 }
@@ -528,6 +666,78 @@ fn draw_grid(frame: &mut canvas::Frame, bounds: Rectangle, viewport: &Viewport) 
         }
         x += step;
     }
+}
+
+/// Hit test over section frames: the caller walks them in reverse paint order so
+/// the frame drawn last takes the click. The resize grip wins over the frame body,
+/// and the name band above the top-left corner behaves like the body.
+fn hit_section<'a>(
+    mut sections: impl Iterator<Item = &'a Section>,
+    world: Point,
+) -> Option<(&'a Section, SectionPart)> {
+    sections.find_map(|section| section_part(section.rect, world).map(|part| (section, part)))
+}
+
+fn section_part(rect: Rect, world: Point) -> Option<SectionPart> {
+    if world.x >= rect.x + rect.width - SECTION_HANDLE
+        && world.x <= rect.x + rect.width
+        && world.y >= rect.y + rect.height - SECTION_HANDLE
+        && world.y <= rect.y + rect.height
+    {
+        Some(SectionPart::Resize)
+    } else if world.x >= rect.x
+        && world.x <= rect.x + rect.width
+        && world.y >= rect.y
+        && world.y <= rect.y + rect.height
+    {
+        Some(SectionPart::Body)
+    } else if world.x >= rect.x
+        && world.x <= rect.x + SECTION_LABEL_WIDTH
+        && world.y >= rect.y - SECTION_LABEL_HEIGHT
+        && world.y < rect.y
+    {
+        Some(SectionPart::Body)
+    } else {
+        None
+    }
+}
+
+/// Dragging the grip tracks the cursor and clamps at the smallest legal frame; the
+/// frame's top-left never moves.
+fn resized(rect: Rect, cursor: Point, anchor: Vector) -> Rect {
+    Rect {
+        x: rect.x,
+        y: rect.y,
+        width: (cursor.x + anchor.x - rect.x).max(SECTION_MIN_WIDTH),
+        height: (cursor.y + anchor.y - rect.y).max(SECTION_MIN_HEIGHT),
+    }
+}
+
+/// Frame paint: a faint fill and a hairline border, tinted by the derived section
+/// status while a run is attached. A selected frame deepens every part of itself.
+fn frame_paint(selected: bool, status: Option<SectionStatus>) -> (Color, Color, f32) {
+    let accent = match status {
+        Some(SectionStatus::Running) => Some(style::PRIMARY),
+        Some(SectionStatus::Complete) => Some(style::SUCCESS),
+        Some(SectionStatus::Failed) => Some(style::ERROR),
+        Some(SectionStatus::Skipped) => Some(style::NEUTRAL),
+        Some(SectionStatus::Pending) | None => None,
+    };
+    let base = accent.unwrap_or(if selected {
+        style::BORDER_STRONG
+    } else {
+        style::BORDER
+    });
+    (
+        fade(base, if selected { 0.12 } else { 0.06 }),
+        fade(base, if selected { 1.0 } else { 0.6 }),
+        if selected { 2.0 } else { 1.0 },
+    )
+}
+
+/// A palette colour at a given opacity, for surfaces painted over the canvas grid.
+fn fade(color: Color, alpha: f32) -> Color {
+    Color { a: alpha, ..color }
 }
 
 fn top_radius(radius: f32) -> Radius {
@@ -606,3 +816,94 @@ fn status_label(status: NodeStatus) -> &'static str {
 
 #[allow(dead_code)]
 fn _structured_statuses(_: &BTreeMap<NodeId, crate::run::NodeRun>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(id: u64, x: f32, y: f32, width: f32, height: f32) -> Section {
+        Section {
+            id: SectionId(id),
+            name: format!("Section {id}"),
+            rect: Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+        }
+    }
+
+    fn hit(frames: &[Section], x: f32, y: f32) -> Option<(SectionId, SectionPart)> {
+        hit_section(frames.iter().rev(), Point::new(x, y)).map(|(section, part)| (section.id, part))
+    }
+
+    #[test]
+    fn section_hits_prefer_the_grip_then_the_topmost_frame() {
+        // Section 2 overlaps section 1 and paints on top of it.
+        let frames = [
+            frame(1, 0.0, 0.0, 400.0, 300.0),
+            frame(2, 300.0, 200.0, 560.0, 420.0),
+        ];
+        assert_eq!(
+            hit(&frames, 350.0, 250.0),
+            Some((SectionId(2), SectionPart::Body))
+        );
+        assert_eq!(
+            hit(&frames, 20.0, 250.0),
+            Some((SectionId(1), SectionPart::Body))
+        );
+        // The grip is the 12 px square at the bottom-right corner: inside it the
+        // frame resizes, just outside it the frame only drags.
+        assert_eq!(
+            hit(&frames, 854.0, 614.0),
+            Some((SectionId(2), SectionPart::Resize))
+        );
+        assert_eq!(
+            hit(&frames, 840.0, 604.0),
+            Some((SectionId(2), SectionPart::Body))
+        );
+        // The name band above the top-left corner selects its frame; the band does
+        // not reach past its width, and nothing outside it is a section.
+        assert_eq!(
+            hit(&frames, 10.0, -8.0),
+            Some((SectionId(1), SectionPart::Body))
+        );
+        assert_eq!(hit(&frames, 400.0 + SECTION_LABEL_WIDTH, -8.0), None);
+        assert_eq!(hit(&frames, -4.0, 150.0), None);
+        assert_eq!(hit(&frames, 150.0, 400.0), None);
+    }
+
+    #[test]
+    fn section_resize_tracks_the_cursor_and_clamps_at_the_minimum() {
+        let rect = Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 560.0,
+            height: 420.0,
+        };
+        let anchor = Vector::new(6.0, 6.0);
+        let grown = resized(rect, Point::new(700.0, 520.0), anchor);
+        assert_eq!((grown.width, grown.height), (606.0, 476.0));
+        let shrunk = resized(rect, Point::new(120.0, 60.0), anchor);
+        assert_eq!(
+            (shrunk.width, shrunk.height),
+            (SECTION_MIN_WIDTH, SECTION_MIN_HEIGHT)
+        );
+        assert_eq!((shrunk.x, shrunk.y), (rect.x, rect.y));
+    }
+
+    #[test]
+    fn selected_and_running_frames_paint_differently_from_idle() {
+        let idle = frame_paint(false, None);
+        let selected = frame_paint(true, None);
+        assert!(selected.2 > idle.2);
+        assert!(selected.1.a > idle.1.a);
+        assert!(selected.0.a > idle.0.a);
+        let running = frame_paint(false, Some(SectionStatus::Running));
+        assert_eq!(fade(style::PRIMARY, 0.6), running.1);
+        let failed = frame_paint(false, Some(SectionStatus::Failed));
+        assert_eq!(fade(style::ERROR, 0.6), failed.1);
+        assert_ne!(running.1, idle.1);
+    }
+}

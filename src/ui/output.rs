@@ -5,12 +5,12 @@ use iced::{
 
 use crate::{
     app::{Forseti, Message},
-    model::{NodeKind, Value},
+    model::{NodeKind, SectionId, Value},
     ui::style,
 };
 
 pub fn view(app: &Forseti) -> Element<'_, Message> {
-    let outputs = app
+    let mut outputs = app
         .workflow
         .nodes
         .values()
@@ -21,10 +21,22 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                     | NodeKind::CodeOutput { .. }
                     | NodeKind::ImageOutput
                     | NodeKind::MediaOutput
-                    | NodeKind::AgentOutput
+                    | NodeKind::End(_)
             )
         })
         .collect::<Vec<_>>();
+    // Tabs follow the order the runner visits blocks, so the results of one
+    // section are read together.
+    let order = app.workflow.section_aware_order().unwrap_or_default();
+    outputs.sort_by_key(|node| {
+        (
+            order
+                .iter()
+                .position(|id| *id == node.id)
+                .unwrap_or(usize::MAX),
+            node.id,
+        )
+    });
     let selected = app
         .output_selected
         .filter(|id| outputs.iter().any(|node| node.id == *id))
@@ -78,7 +90,29 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     }
 
     let mut tabs = row![].spacing(style::SPACE_XS);
+    let mut group: Option<SectionId> = None;
+    let mut grouped = false;
     for node in &outputs {
+        let section = app.workflow.section_of(node.id);
+        if !grouped || section != group {
+            grouped = true;
+            group = section;
+            if let Some(frame) = section.and_then(|id| app.workflow.sections.get(&id)) {
+                let label = match app.runner.as_ref() {
+                    Some(runner) => format!(
+                        "{} · {}",
+                        frame.name,
+                        style::section_status_label(runner.section_status(frame.id))
+                    ),
+                    None => frame.name.clone(),
+                };
+                tabs = tabs.push(
+                    text(label)
+                        .size(style::TEXT_OVERLINE)
+                        .color(style::TEXT_DIM),
+                );
+            }
+        }
         let active = Some(node.id) == selected;
         tabs = tabs.push(
             button(text(node.title.clone()).size(style::TEXT_SECONDARY))
@@ -122,7 +156,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         ));
     }
     match &node.kind {
-        NodeKind::TextOutput | NodeKind::AgentOutput => {
+        NodeKind::TextOutput | NodeKind::End(_) => {
             result = result.push(
                 text(
                     run.received

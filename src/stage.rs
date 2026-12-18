@@ -60,13 +60,17 @@ pub async fn execute(
     }
 }
 
-/// Received text joined with newlines, matching how `AgentOutput` joins values.
-/// Optional-input stages receive an empty string when nothing arrived.
+/// Received text joined with newlines, matching how the End part joins values.
+/// Optional-input stages receive an empty string when nothing arrived. File and
+/// image inputs, which Start reads from a path, reach a stage as that path: the
+/// stage reads or writes the file itself.
 fn received_text(received: &[ReceivedValue], label: &str) -> Result<String, NodeFailure> {
     let mut parts = Vec::with_capacity(received.len());
     for value in received {
         match value.value.as_ref() {
             GraphValue::Text(text) => parts.push(text.clone()),
+            GraphValue::File(file) => parts.push(file.path.display().to_string()),
+            GraphValue::Image(image) => parts.push(image.path.display().to_string()),
             other => {
                 return Err(NodeFailure::new(format!(
                     "{label} requires Text input; received {}",

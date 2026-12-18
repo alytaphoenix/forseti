@@ -5,6 +5,7 @@ use iced::{
 
 use crate::{
     app::{Forseti, Message},
+    model::{NodeKind, SectionId},
     ui::style,
 };
 
@@ -26,6 +27,8 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
             .padding(style::BUTTON_PADDING)
             .style(style::secondary_button)
             .on_press(Message::OpenLibrary),
+        style::section_title("outline"),
+        outline(app),
         style::section_title("favorites"),
     ]
     .spacing(style::SPACE_LG)
@@ -94,4 +97,85 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     .height(Length::Fill)
     .style(style::panel_style)
     .into()
+}
+
+/// The workflow as the runner will walk it: every section as one group of
+/// blocks, unsectioned blocks under "Other blocks".
+fn outline(app: &Forseti) -> Element<'_, Message> {
+    let order = app
+        .workflow
+        .section_aware_order()
+        .unwrap_or_else(|_| app.workflow.nodes.keys().copied().collect());
+    if order.is_empty() {
+        return style::empty_state("Empty canvas", "Add a Start block to begin.");
+    }
+    let mut outline = column![].spacing(style::SPACE_XS).width(Length::Fill);
+    let mut group: Option<SectionId> = None;
+    let mut grouped = false;
+    for id in order {
+        let Some(node) = app.workflow.nodes.get(&id) else {
+            continue;
+        };
+        let section = app.workflow.section_of(id);
+        if !grouped || section != group {
+            grouped = true;
+            group = section;
+            let frame = section.and_then(|id| app.workflow.sections.get(&id));
+            let color = frame
+                .and_then(|frame| {
+                    app.runner
+                        .as_ref()
+                        .map(|runner| style::section_status_color(runner.section_status(frame.id)))
+                })
+                .unwrap_or(style::TEXT_DIM);
+            let label = frame
+                .map(|frame| frame.name.clone())
+                .unwrap_or_else(|| "Other blocks".to_owned());
+            outline = outline.push(
+                button(
+                    row![
+                        style::dot(color, 7.0),
+                        text(label)
+                            .size(style::TEXT_SECONDARY)
+                            .font(style::semibold())
+                            .color(style::TEXT_MUTED),
+                    ]
+                    .spacing(style::SPACE_SM)
+                    .align_y(Alignment::Center),
+                )
+                .padding([2.0, style::SPACE_XS])
+                .style(style::ghost_button)
+                .on_press_maybe(section.map(Message::CanvasSelectSection)),
+            );
+        }
+        let marker = match &node.kind {
+            NodeKind::Start(_) | NodeKind::End(_) => node.kind.kind_label(),
+            _ => "",
+        };
+        outline = outline.push(
+            row![
+                space().width(style::SPACE_MD),
+                button(
+                    row![
+                        style::dot(style::kind_color(node.kind.template_category()), 6.0),
+                        text(node.title.clone())
+                            .size(style::TEXT_BODY)
+                            .color(style::TEXT)
+                            .width(Length::Fill),
+                        text(marker)
+                            .size(style::TEXT_OVERLINE)
+                            .color(style::TEXT_DIM),
+                    ]
+                    .spacing(style::SPACE_SM)
+                    .align_y(Alignment::Center)
+                )
+                .padding([2.0, style::SPACE_XS])
+                .style(style::ghost_button)
+                .on_press_maybe((!app.run_active()).then_some(Message::CanvasSelectNode(id))),
+            ]
+            .spacing(style::SPACE_XS)
+            .width(Length::Fill),
+        );
+    }
+    outline.into()
 }

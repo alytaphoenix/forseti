@@ -178,10 +178,19 @@ fn canvas_panel(app: &Forseti) -> Element<'_, Message> {
                 .size(style::TEXT_BODY)
                 .font(style::semibold())
                 .color(style::TEXT_MUTED),
-            text(format!("{} nodes", app.workflow.nodes.len()))
-                .size(style::TEXT_OVERLINE)
-                .color(style::TEXT_DIM),
+            text(format!(
+                "{} nodes · {} sections",
+                app.workflow.nodes.len(),
+                app.workflow.sections.len()
+            ))
+            .size(style::TEXT_OVERLINE)
+            .color(style::TEXT_DIM),
             space().width(Length::Fill),
+            style::pill(
+                "Section",
+                style::secondary_button,
+                Some(Message::AddSection)
+            ),
             style::pill("−", style::secondary_button, Some(Message::CanvasZoomOut)),
             style::pill("+", style::secondary_button, Some(Message::CanvasZoomIn)),
             style::pill("Fit", style::secondary_button, Some(Message::CanvasFit)),

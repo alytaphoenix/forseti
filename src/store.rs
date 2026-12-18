@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -7,9 +8,12 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
+    conversation::{
+        CONVERSATION_FORMAT_VERSION, ConversationId, ConversationMessage, ConversationRecord,
+    },
     model::{AgentTool, GroupId, NodeId, RunId, TaskId, Workflow},
     run::Runner,
-    task::{GroupRecord, TaskRecord},
+    task::{GroupRecord, MessageAuthor, TaskRecord},
     tool::CommandResult,
 };
 
@@ -20,6 +24,9 @@ const CALLS: TableDefinition<&str, &[u8]> = TableDefinition::new("calls");
 const APPROVALS: TableDefinition<&str, &[u8]> = TableDefinition::new("approvals");
 const REVIEWS: TableDefinition<&str, &[u8]> = TableDefinition::new("reviews");
 const AUDIT: TableDefinition<&str, &[u8]> = TableDefinition::new("audit_events");
+const CONVERSATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("conversations");
+const CONVERSATION_SEQ: TableDefinition<&str, u64> = TableDefinition::new("conversation_sequence");
+const CONVERSATION_SEQ_KEY: &str = "next";
 const FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, thiserror::Error)]
@@ -65,6 +72,9 @@ pub struct RunRecord {
     pub lease_until_ms: u64,
     #[serde(default)]
     pub parent: Option<WorkflowCallParent>,
+    /// The conversation this run answers, when a human message started it.
+    #[serde(default)]
+    pub conversation: Option<ConversationId>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -183,6 +193,19 @@ impl RecordVersion for crate::review::ReviewRecord {
     }
 }
 
+impl RecordVersion for ConversationRecord {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn bump_revision(&mut self) -> Result<(), StoreError> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Invalid("conversation revision exhausted".into()))?;
+        Ok(())
+    }
+}
+
 impl RecordVersion for ApprovalRecord {
     fn revision(&self) -> u64 {
         self.revision
@@ -234,6 +257,8 @@ impl Store {
             .map_err(|error| StoreError::Database(error.to_string()))?;
         {
             txn.open_table(RUNS).map_err(db_error)?;
+            txn.open_table(CONVERSATIONS).map_err(db_error)?;
+            txn.open_table(CONVERSATION_SEQ).map_err(db_error)?;
             txn.open_table(TASKS).map_err(db_error)?;
             txn.open_table(GROUPS).map_err(db_error)?;
             txn.open_table(CALLS).map_err(db_error)?;
@@ -252,7 +277,34 @@ impl Store {
         workflow: Workflow,
         external_runner: Option<Runner>,
     ) -> Result<RunRecord, StoreError> {
-        self.insert_run(source_path, working_dir, workflow, external_runner, None)
+        self.insert_run(
+            source_path,
+            working_dir,
+            workflow,
+            external_runner,
+            None,
+            None,
+        )
+    }
+
+    /// A run started by a message in `conversation`, so its chat End can answer the
+    /// conversation it came from.
+    pub fn create_run_in_conversation(
+        &self,
+        conversation: ConversationId,
+        source_path: Option<PathBuf>,
+        working_dir: PathBuf,
+        workflow: Workflow,
+        external_runner: Option<Runner>,
+    ) -> Result<RunRecord, StoreError> {
+        self.insert_run(
+            source_path,
+            working_dir,
+            workflow,
+            external_runner,
+            None,
+            Some(conversation),
+        )
     }
 
     pub fn create_workflow_run(
@@ -269,6 +321,7 @@ impl Store {
             workflow,
             Some(runner),
             Some(parent),
+            None,
         )
     }
 
@@ -279,6 +332,7 @@ impl Store {
         workflow: Workflow,
         external_runner: Option<Runner>,
         parent: Option<WorkflowCallParent>,
+        conversation: Option<ConversationId>,
     ) -> Result<RunRecord, StoreError> {
         let now = crate::task::now_ms();
         let record = RunRecord {
@@ -295,6 +349,7 @@ impl Store {
             lease_owner: None,
             lease_until_ms: 0,
             parent,
+            conversation,
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -383,6 +438,147 @@ impl Store {
         }
         txn.commit().map_err(db_error)?;
         Ok(record)
+    }
+
+    pub fn create_conversation(
+        &self,
+        workflow_path: Option<PathBuf>,
+        title: &str,
+    ) -> Result<ConversationRecord, StoreError> {
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        let record = {
+            let mut sequence = txn.open_table(CONVERSATION_SEQ).map_err(db_error)?;
+            let next = sequence
+                .get(CONVERSATION_SEQ_KEY)
+                .map_err(db_error)?
+                .map(|current| current.value() + 1)
+                .unwrap_or(1);
+            sequence
+                .insert(CONVERSATION_SEQ_KEY, next)
+                .map_err(db_error)?;
+            drop(sequence);
+            let now = crate::task::now_ms();
+            let record = ConversationRecord {
+                format_version: CONVERSATION_FORMAT_VERSION,
+                id: ConversationId(next),
+                workflow_path,
+                title: title.to_owned(),
+                created_at_ms: now,
+                revision: 1,
+                messages: Vec::new(),
+            };
+            let bytes = encode(&record)?;
+            let mut table = txn.open_table(CONVERSATIONS).map_err(db_error)?;
+            table
+                .insert(record.id.0.to_string().as_str(), bytes.as_slice())
+                .map_err(db_error)?;
+            record
+        };
+        txn.commit().map_err(db_error)?;
+        Ok(record)
+    }
+
+    pub fn load_conversation(&self, id: ConversationId) -> Result<ConversationRecord, StoreError> {
+        self.get(CONVERSATIONS, &id.0.to_string())
+    }
+
+    /// Conversations newest first; `None` lists every workflow's conversations. A
+    /// tie on the creation millisecond resolves to the newer conversation first.
+    pub fn list_conversations(
+        &self,
+        workflow_path: Option<&Path>,
+    ) -> Result<Vec<ConversationRecord>, StoreError> {
+        let mut records = self.list_records::<ConversationRecord>(CONVERSATIONS)?;
+        if let Some(path) = workflow_path {
+            records.retain(|record| record.workflow_path.as_deref() == Some(path));
+        }
+        records.sort_by(|left, right| {
+            right
+                .created_at_ms
+                .cmp(&left.created_at_ms)
+                .then(right.id.0.cmp(&left.id.0))
+        });
+        Ok(records)
+    }
+
+    /// Append one message, guarded by the caller's revision, exactly like
+    /// [`Store::update_task`]: a stale revision is refused with
+    /// [`StoreError::Conflict`] and leaves the stored conversation untouched.
+    pub fn append_message(
+        &self,
+        id: ConversationId,
+        revision: u64,
+        message: ConversationMessage,
+    ) -> Result<ConversationRecord, StoreError> {
+        self.update_record(
+            CONVERSATIONS,
+            &id.0.to_string(),
+            revision,
+            |record: &mut ConversationRecord| {
+                record.messages.push(message);
+                Ok(())
+            },
+        )
+    }
+
+    /// Post each chat End's text of `runner` into the conversation its run belongs
+    /// to, and report how many messages were actually posted. A run without a
+    /// conversation posts nothing, and an answer already present for a
+    /// `(run_id, node_id)` pair is never posted twice, so repeated pumps (and a pump
+    /// after a restart) cannot answer the human again.
+    pub fn post_run_replies(&self, run_id: RunId, runner: &Runner) -> Result<usize, StoreError> {
+        let Some(conversation_id) = self.load_run(run_id)?.conversation else {
+            return Ok(0);
+        };
+        let replies = runner.chat_replies();
+        if replies.is_empty() {
+            return Ok(0);
+        }
+        for _ in 0..16 {
+            let conversation = self.load_conversation(conversation_id)?;
+            let answered = conversation
+                .messages
+                .iter()
+                .filter(|message| message.run_id == run_id)
+                .filter_map(|message| message.node_id)
+                .collect::<BTreeSet<NodeId>>();
+            let fresh = replies
+                .iter()
+                .filter(|(node_id, _)| !answered.contains(node_id))
+                .cloned()
+                .collect::<Vec<_>>();
+            if fresh.is_empty() {
+                return Ok(0);
+            }
+            let now = crate::task::now_ms();
+            let result = self.update_record(
+                CONVERSATIONS,
+                &conversation_id.0.to_string(),
+                conversation.revision,
+                |record: &mut ConversationRecord| {
+                    for (node_id, text) in &fresh {
+                        record.messages.push(ConversationMessage {
+                            author: MessageAuthor::Agent,
+                            body: text.clone(),
+                            timestamp_ms: now,
+                            run_id,
+                            node_id: Some(*node_id),
+                            attachments: Vec::new(),
+                        });
+                    }
+                    Ok(())
+                },
+            );
+            match result {
+                Ok(_) => return Ok(fresh.len()),
+                Err(StoreError::Conflict) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StoreError::Conflict)
     }
 
     pub fn insert_task(&self, task: &TaskRecord) -> Result<(), StoreError> {
@@ -839,7 +1035,13 @@ fn db_error(error: impl std::fmt::Display) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CommandTool, WorkflowToolDefinition};
+    use crate::{
+        dispatch::{RunServices, ToolDispatcher, ToolInvocation},
+        model::{
+            CommandTool, EndDefinition, EndTarget, NodeKind, Point, PortId, StartDefinition,
+            StartInput, StartInputKind, StartSource, StartValues, WorkflowToolDefinition,
+        },
+    };
 
     #[derive(serde::Serialize)]
     struct LegacyCallRecord {
@@ -965,5 +1167,317 @@ mod tests {
         let legacy_run: RunRecord = decode(&legacy_bytes).expect("legacy run record");
         assert_eq!(legacy_run.id, run.id);
         assert_eq!(legacy_run.parent, None);
+        assert_eq!(legacy_run.conversation, None);
+    }
+
+    fn chat_message(
+        author: MessageAuthor,
+        body: &str,
+        run_id: RunId,
+        node_id: Option<NodeId>,
+        attachments: Vec<(StartInputKind, PathBuf)>,
+    ) -> ConversationMessage {
+        ConversationMessage {
+            author,
+            body: body.to_owned(),
+            timestamp_ms: crate::task::now_ms(),
+            run_id,
+            node_id,
+            attachments,
+        }
+    }
+
+    #[test]
+    fn conversation_round_trip_and_revision_conflict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("runtime.redb")).expect("store");
+        let workflow_path = dir.path().join("release-notes.forseti.json");
+        let created = store
+            .create_conversation(Some(workflow_path.clone()), "Release notes")
+            .expect("create conversation");
+        assert_eq!(created.format_version, CONVERSATION_FORMAT_VERSION);
+        assert_eq!(created.revision, 1);
+        assert_eq!(created.title, "Release notes");
+        assert_eq!(
+            created.workflow_path.as_deref(),
+            Some(workflow_path.as_path())
+        );
+        assert!(created.messages.is_empty());
+
+        let run_id = RunId(uuid::Uuid::new_v4());
+        let document = PathBuf::from("/tmp/spec.md");
+        let asked = store
+            .append_message(
+                created.id,
+                created.revision,
+                chat_message(
+                    MessageAuthor::User,
+                    "draft the notes",
+                    run_id,
+                    None,
+                    vec![(StartInputKind::File, document.clone())],
+                ),
+            )
+            .expect("append the human message");
+        let answered = store
+            .append_message(
+                asked.id,
+                asked.revision,
+                chat_message(
+                    MessageAuthor::Agent,
+                    "here they are",
+                    run_id,
+                    Some(NodeId(2)),
+                    vec![],
+                ),
+            )
+            .expect("append the workflow answer");
+        assert_eq!(answered.revision, 3);
+        assert_eq!(
+            answered
+                .messages
+                .iter()
+                .map(|message| (message.author.clone(), message.body.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (MessageAuthor::User, "draft the notes"),
+                (MessageAuthor::Agent, "here they are"),
+            ],
+            "messages keep their order and author"
+        );
+        assert_eq!(
+            answered.messages[0].attachments,
+            vec![(StartInputKind::File, document)]
+        );
+        assert_eq!(answered.messages[1].node_id, Some(NodeId(2)));
+        assert_eq!(answered.messages[1].run_id, run_id);
+        assert_eq!(
+            store.load_conversation(answered.id).expect("reload"),
+            answered
+        );
+
+        let conflict = store
+            .append_message(
+                answered.id,
+                answered.revision - 1,
+                chat_message(MessageAuthor::User, "too late", run_id, None, vec![]),
+            )
+            .expect_err("a stale revision must conflict");
+        assert!(matches!(conflict, StoreError::Conflict), "{conflict}");
+        assert_eq!(
+            store.load_conversation(answered.id).expect("reload"),
+            answered,
+            "a refused append must not touch the stored conversation"
+        );
+
+        let scratch = store
+            .create_conversation(None, "Scratch")
+            .expect("create second conversation");
+        assert_eq!(scratch.id.0, created.id.0 + 1);
+        assert_eq!(
+            store
+                .list_conversations(None)
+                .expect("list all")
+                .into_iter()
+                .map(|conversation| conversation.id)
+                .collect::<Vec<_>>(),
+            vec![scratch.id, created.id],
+            "newest conversation first"
+        );
+        assert_eq!(
+            store
+                .list_conversations(Some(&workflow_path))
+                .expect("list one workflow")
+                .into_iter()
+                .map(|conversation| conversation.id)
+                .collect::<Vec<_>>(),
+            vec![created.id]
+        );
+    }
+
+    #[derive(Debug)]
+    struct TestDispatcher;
+
+    impl ToolDispatcher for TestDispatcher {
+        fn dispatch(
+            &self,
+            invocation: ToolInvocation,
+        ) -> futures::future::BoxFuture<'static, CommandResult> {
+            Box::pin(async move {
+                CommandResult {
+                    content: format!("test dispatch: {}", invocation.tool.name()),
+                    is_error: false,
+                    duration: std::time::Duration::ZERO,
+                }
+            })
+        }
+    }
+
+    /// The smallest conversation a human can have with a workflow: one chat Start,
+    /// one chat End, and the text the human typed straight through.
+    async fn chat_run(input: &str) -> (Workflow, Runner, NodeId) {
+        let mut workflow = Workflow::default();
+        let start = workflow.add_node(
+            NodeKind::Start(StartDefinition {
+                source: StartSource::Chat,
+                inputs: vec![StartInput {
+                    kind: StartInputKind::Text,
+                    name: "input".to_owned(),
+                    required: true,
+                }],
+            }),
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
+        let end = workflow.add_node(
+            NodeKind::End(EndDefinition {
+                target: EndTarget::Chat,
+            }),
+            Point { x: 320.0, y: 0.0 },
+            None,
+        );
+        workflow
+            .connect(start, PortId::Out, end, PortId::In)
+            .expect("connect start to end");
+        let mut runner = Runner::new_with_inputs(
+            workflow.clone(),
+            std::env::current_dir().expect("cwd"),
+            StartValues {
+                text: Some(input.to_owned()),
+                ..StartValues::default()
+            },
+        )
+        .expect("chat runner");
+        let services = RunServices {
+            run_id: RunId(uuid::Uuid::new_v4()),
+            dispatcher: Arc::new(TestDispatcher),
+        };
+        loop {
+            match runner.next_step(&services) {
+                crate::run::RunStep::Execute(execution) => {
+                    let node_id = execution.node_id;
+                    let result = execution.execute().await;
+                    runner.complete(node_id, result);
+                }
+                crate::run::RunStep::WaitForHuman(pending) => {
+                    runner.resolve_human(pending.node_id, true, std::collections::BTreeMap::new());
+                }
+                crate::run::RunStep::WaitForAgents(_) => {
+                    panic!("unexpected durable group in embedded test")
+                }
+                crate::run::RunStep::Finished(_) => break,
+            }
+        }
+        (workflow, runner, end)
+    }
+
+    #[tokio::test]
+    async fn run_reply_posts_once_per_end_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("runtime.redb")).expect("store");
+        let conversation = store
+            .create_conversation(None, "Release bot")
+            .expect("conversation");
+
+        let (workflow, runner, end) = chat_run("keep this").await;
+        assert_eq!(runner.chat_replies().len(), 1);
+        let run = store
+            .create_run_in_conversation(
+                conversation.id,
+                None,
+                dir.path().to_path_buf(),
+                workflow,
+                Some(runner.clone()),
+            )
+            .expect("run in conversation");
+        assert_eq!(run.conversation, Some(conversation.id));
+
+        assert_eq!(
+            store
+                .post_run_replies(run.id, &runner)
+                .expect("post the first answer"),
+            1
+        );
+        let posted = store
+            .load_conversation(conversation.id)
+            .expect("reload conversation");
+        assert_eq!(posted.messages.len(), 1);
+        assert_eq!(
+            posted.messages[0],
+            ConversationMessage {
+                author: MessageAuthor::Agent,
+                body: "keep this".to_owned(),
+                timestamp_ms: posted.messages[0].timestamp_ms,
+                run_id: run.id,
+                node_id: Some(end),
+                attachments: Vec::new(),
+            }
+        );
+        assert_eq!(
+            store
+                .post_run_replies(run.id, &runner)
+                .expect("pump the same run again"),
+            0,
+            "a repeated pump must not answer twice"
+        );
+        assert_eq!(
+            store
+                .load_conversation(conversation.id)
+                .expect("reload")
+                .messages
+                .len(),
+            1
+        );
+
+        let (workflow, second, _) = chat_run("and the changelog").await;
+        let second_run = store
+            .create_run_in_conversation(
+                conversation.id,
+                None,
+                dir.path().to_path_buf(),
+                workflow,
+                Some(second.clone()),
+            )
+            .expect("second run in conversation");
+        assert_eq!(
+            store
+                .post_run_replies(second_run.id, &second)
+                .expect("post the second answer"),
+            1,
+            "the same End block in another run is a different answer"
+        );
+        let posted = store
+            .load_conversation(conversation.id)
+            .expect("reload conversation");
+        assert_eq!(
+            posted
+                .messages
+                .iter()
+                .map(|message| (message.run_id, message.body.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(run.id, "keep this"), (second_run.id, "and the changelog"),]
+        );
+        assert_eq!(
+            store
+                .post_run_replies(run.id, &runner)
+                .expect("pump the first run again"),
+            0
+        );
+
+        let plain = store
+            .create_run(
+                None,
+                dir.path().to_path_buf(),
+                Workflow::default(),
+                Some(runner.clone()),
+            )
+            .expect("run without a conversation");
+        assert_eq!(plain.conversation, None);
+        assert_eq!(
+            store
+                .post_run_replies(plain.id, &runner)
+                .expect("answer nowhere"),
+            0
+        );
     }
 }

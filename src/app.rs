@@ -8,13 +8,15 @@ use iced::{Task, widget::text_editor};
 
 use crate::{
     broker::Broker,
+    conversation::{ConversationMessage, ConversationRecord},
     dispatch::RunServices,
     files,
     library::{self, LibraryFile, TemplateCatalog, TemplateId},
     model::{
-        AgentMode, Edge, FilePredicate, GithubPrAction, GroupFlow, GroupId, HttpMethod,
+        AgentMode, Edge, EndTarget, FilePredicate, GithubPrAction, GroupFlow, GroupId, HttpMethod,
         HumanGateParameter, JiraAction, LogicOperation, NodeId, NodeKind, Point, PortId, Predicate,
-        ReviewMode, ReviewRequirements, RunId, StartPolicy, TaskId, Value, Viewport, Workflow,
+        Rect, ReviewMode, ReviewRequirements, RunId, SectionId, StartInput, StartInputKind,
+        StartPolicy, StartSource, StartValues, TaskId, Value, Viewport, Workflow,
     },
     review::{ReviewAnchor, ReviewId, ReviewRecord},
     run::{NodeFailure, NodeOutput, PendingHuman, RunStatus, RunStep, Runner},
@@ -253,6 +255,26 @@ pub enum Message {
     CanvasFit,
     CanvasZoomIn,
     CanvasZoomOut,
+    AddSection,
+    CanvasSelectSection(SectionId),
+    CanvasMoveSection {
+        id: SectionId,
+        position: Point,
+    },
+    CanvasResizeSection {
+        id: SectionId,
+        rect: Rect,
+    },
+    SetSectionName(SectionId, String),
+    FitSectionToContents(SectionId),
+    DeleteSelectedSection,
+    SetStartSource(NodeId, StartSource),
+    AddStartInput(NodeId),
+    RemoveStartInput(NodeId, usize),
+    SetStartInputName(NodeId, usize, String),
+    SetStartInputKind(NodeId, usize, StartInputKind),
+    SetStartInputRequired(NodeId, usize, bool),
+    SetEndTarget(NodeId, EndTarget),
     AddTemplate(TemplateId),
     DeleteSelected,
     DuplicateSelected,
@@ -268,6 +290,12 @@ pub enum Message {
     ConfirmDiscard,
     ConfirmDiscardSave,
     CancelDiscard,
+    ConversationDraft(String),
+    ConversationAttach(StartInputKind),
+    ConversationAttachFinished(StartInputKind, Option<PathBuf>),
+    ConversationRemoveAttachment(StartInputKind),
+    SendConversationMessage,
+    NewConversation,
     SetNodeTitle(NodeId, String),
     ChatEdited(NodeId, text_editor::Action),
     SetNodePathString(NodeId, PathField, String),
@@ -394,6 +422,7 @@ pub struct Forseti {
     pub dirty: bool,
     pub selected_node: Option<NodeId>,
     pub selected_edge: Option<Edge>,
+    pub selected_section: Option<SectionId>,
     pub library: TemplateCatalog,
     pub library_read_only: bool,
     pub library_error: Option<String>,
@@ -439,6 +468,9 @@ pub struct Forseti {
     pub refresh_in_flight: bool,
     pub attached_run: Option<RunId>,
     pub chat_draft: String,
+    pub conversation: Option<ConversationRecord>,
+    pub conversation_draft: String,
+    pub conversation_attachments: Vec<(StartInputKind, PathBuf)>,
     pub comment_draft: String,
     pub selected_review: Option<ReviewId>,
     pub review_anchor: Option<ReviewAnchor>,
@@ -459,6 +491,19 @@ pub struct Forseti {
 }
 
 impl Forseti {
+    /// The Start block a human can talk to, if this workflow has one.
+    pub fn chat_start(&self) -> Option<crate::model::StartDefinition> {
+        self.workflow
+            .nodes
+            .values()
+            .find_map(|node| match &node.kind {
+                NodeKind::Start(definition) if definition.source == StartSource::Chat => {
+                    Some(definition.clone())
+                }
+                _ => None,
+            })
+    }
+
     pub fn selected_is_attached(&self) -> bool {
         self.selected_run.is_some() && self.selected_run == self.attached_run
     }
@@ -567,6 +612,10 @@ impl Forseti {
         self.dirty = false;
         self.selected_node = None;
         self.selected_edge = None;
+        self.selected_section = None;
+        self.conversation = None;
+        self.conversation_draft.clear();
+        self.conversation_attachments.clear();
         self.runner = None;
         self.services = None;
         self.pending_human = None;
@@ -835,6 +884,18 @@ impl Forseti {
                 return Task::none();
             }
         };
+        self.begin_driving(store, record, runner, external)
+    }
+
+    /// Hand a freshly created run record to the app: local runs advance on the
+    /// UI thread, runs with external blocks are handed to the durable runtime.
+    fn begin_driving(
+        &mut self,
+        store: Arc<Store>,
+        record: RunRecord,
+        runner: Runner,
+        external: bool,
+    ) -> Task<Message> {
         let dispatcher: Arc<dyn crate::dispatch::ToolDispatcher> =
             Arc::new(Broker::new(store.clone()));
         self.services = Some(RunServices {
@@ -877,6 +938,182 @@ impl Forseti {
         self.advance_run()
     }
 
+    /// Pick the file for one declared Start input of this kind.
+    fn request_attachment(&self, kind: StartInputKind) -> Task<Message> {
+        let task = async move {
+            let picked = match kind {
+                StartInputKind::Image => {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter(
+                            "Image",
+                            &["png", "jpg", "jpeg", "gif", "webp", "tiff", "bmp"],
+                        )
+                        .pick_file()
+                        .await
+                }
+                StartInputKind::Json => {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("JSON document", &["json"])
+                        .pick_file()
+                        .await
+                }
+                _ => rfd::AsyncFileDialog::new().pick_file().await,
+            };
+            Message::ConversationAttachFinished(
+                kind,
+                picked.map(|handle| handle.path().to_path_buf()),
+            )
+        };
+        Task::perform(task, |message| message)
+    }
+
+    /// One message is one new run: the human turn becomes the Start values of a
+    /// fresh run, and the workflow's chat `End` blocks post the answer back.
+    fn send_conversation_message(&mut self) -> Task<Message> {
+        if self.run_active() {
+            return Task::none();
+        }
+        let Some(start) = self.chat_start() else {
+            self.push_error("this workflow has no Start addressed to chat");
+            return Task::none();
+        };
+        let body = self.conversation_draft.trim().to_owned();
+        let mut values = StartValues::default();
+        for input in &start.inputs {
+            let attached = self
+                .conversation_attachments
+                .iter()
+                .find(|(kind, _)| *kind == input.kind)
+                .map(|(_, path)| path.clone());
+            match input.kind {
+                StartInputKind::Text => {
+                    values.text = (!body.is_empty()).then(|| body.clone());
+                }
+                StartInputKind::File => values.file = attached,
+                StartInputKind::Image => values.image = attached,
+                StartInputKind::Json => {
+                    let Some(path) = attached else {
+                        continue;
+                    };
+                    match std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    {
+                        Some(parsed) => values.json = Some(parsed),
+                        None => {
+                            self.push_error(format!("{} is not valid JSON", path.display()));
+                            return Task::none();
+                        }
+                    }
+                }
+            }
+        }
+        for input in start.inputs.iter().filter(|input| input.required) {
+            let missing = match input.kind {
+                StartInputKind::Text => values.text.is_none(),
+                StartInputKind::File => values.file.is_none(),
+                StartInputKind::Image => values.image.is_none(),
+                StartInputKind::Json => values.json.is_none(),
+            };
+            if missing {
+                self.push_error(format!("Start requires the {} input", input.name));
+                return Task::none();
+            }
+        }
+        let working_dir = self
+            .current_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let runner =
+            match Runner::new_with_inputs(self.workflow.clone(), working_dir.clone(), values) {
+                Ok(runner) => runner,
+                Err(error) => {
+                    self.push_error(error.to_string());
+                    return Task::none();
+                }
+            };
+        let Some(store) = self.store.clone() else {
+            self.push_error("runtime database is unavailable");
+            return Task::none();
+        };
+        let title = self
+            .current_path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled workflow".to_owned());
+        let conversation = match self.conversation.clone() {
+            Some(existing) => existing,
+            None => match store.create_conversation(self.current_path.clone(), &title) {
+                Ok(created) => created,
+                Err(error) => {
+                    self.push_error(format!("could not open a conversation: {error}"));
+                    return Task::none();
+                }
+            },
+        };
+        let external = crate::external::has_external_nodes(&self.workflow);
+        let record = match store.create_run_in_conversation(
+            conversation.id,
+            self.current_path.clone(),
+            working_dir,
+            self.workflow.clone(),
+            external.then_some(runner.clone()),
+        ) {
+            Ok(record) => record,
+            Err(error) => {
+                self.push_error(format!("could not create run record: {error}"));
+                return Task::none();
+            }
+        };
+        let turn = ConversationMessage {
+            author: crate::task::MessageAuthor::User,
+            body: body.clone(),
+            timestamp_ms: crate::task::now_ms(),
+            run_id: record.id,
+            node_id: None,
+            attachments: std::mem::take(&mut self.conversation_attachments),
+        };
+        self.conversation_draft.clear();
+        match store.append_message(conversation.id, conversation.revision, turn) {
+            Ok(updated) => self.conversation = Some(updated),
+            Err(error) => {
+                self.push_error(format!("could not record your message: {error}"));
+                return Task::none();
+            }
+        }
+        self.begin_driving(store, record, runner, external)
+    }
+
+    /// Post the text of every chat `End` block back into the run's conversation.
+    fn post_conversation_replies(&mut self) {
+        let (Some(store), Some(runner), Some(run_id)) = (
+            self.store.clone(),
+            self.runner.clone(),
+            self.services.as_ref().map(|services| services.run_id),
+        ) else {
+            return;
+        };
+        match store.post_run_replies(run_id, &runner) {
+            Ok(0) => {}
+            Ok(_) => self.reload_conversation(),
+            Err(error) => self.push_error(format!("could not post the reply: {error}")),
+        }
+    }
+
+    /// Reload the open conversation, so an answer posted by another process
+    /// (a durable pump, or a sent turn) shows up in the transcript.
+    fn reload_conversation(&mut self) {
+        let (Some(store), Some(record)) = (self.store.clone(), self.conversation.as_ref()) else {
+            return;
+        };
+        if let Ok(loaded) = store.load_conversation(record.id) {
+            self.conversation = Some(loaded);
+        }
+    }
+
     fn advance_run(&mut self) -> Task<Message> {
         let generation = self.run_generation;
         let step = match (self.runner.as_mut(), self.services.as_ref()) {
@@ -914,6 +1151,7 @@ impl Forseti {
                     RunStatus::Cancelled => AppRunStatus::Cancelled,
                     _ => AppRunStatus::Completed,
                 };
+                self.post_conversation_replies();
                 self.sync_outputs();
                 Task::none()
             }
@@ -1212,6 +1450,109 @@ impl Forseti {
         }
     }
 
+    /// Section frames and Start/End settings are edit-time configuration: a run
+    /// in flight reads the workflow it started with and must not be edited.
+    fn edit_section(&mut self, id: SectionId, edit: impl FnOnce(&mut Workflow, SectionId)) {
+        if self.run_active() {
+            return;
+        }
+        edit(&mut self.workflow, id);
+        self.mark_dirty();
+    }
+
+    fn edit_node_kind(&mut self, id: NodeId, edit: impl FnOnce(&mut NodeKind)) {
+        if self.run_active() {
+            return;
+        }
+        if let Some(node) = self.workflow.nodes.get_mut(&id) {
+            edit(&mut node.kind);
+            self.mark_dirty();
+        }
+    }
+
+    /// A new frame is dropped over the centre of the visible canvas.
+    fn new_section_rect(&self) -> Rect {
+        let viewport = self.workflow.viewport;
+        let centre = Point {
+            x: (450.0 - viewport.x) / viewport.zoom,
+            y: (250.0 - viewport.y) / viewport.zoom,
+        };
+        Rect {
+            x: centre.x - crate::model::NODE_WIDTH,
+            y: centre.y - crate::model::NODE_HEIGHT,
+            width: crate::model::NODE_WIDTH * 2.0,
+            height: crate::model::NODE_HEIGHT * 2.0,
+        }
+    }
+
+    /// Wrap a frame around every block it holds, so a frame that drifted away
+    /// from its blocks can be pulled back over them.
+    fn section_contents_rect(&self, id: SectionId) -> Option<Rect> {
+        const PAD: f32 = 32.0;
+        let members = self.workflow.section_members(id);
+        if members.is_empty() {
+            return None;
+        }
+        let positions: Vec<Point> = members
+            .iter()
+            .filter_map(|member| self.workflow.nodes.get(member))
+            .map(|node| node.position)
+            .collect();
+        let min_x = positions.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let min_y = positions.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let max_x = positions
+            .iter()
+            .map(|p| p.x + crate::model::NODE_WIDTH)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = positions
+            .iter()
+            .map(|p| p.y + crate::model::NODE_HEIGHT)
+            .fold(f32::NEG_INFINITY, f32::max);
+        Some(Rect {
+            x: min_x - PAD,
+            y: min_y - PAD,
+            width: max_x - min_x + PAD * 2.0,
+            height: max_y - min_y + PAD * 2.0,
+        })
+    }
+
+    fn delete_selected_section(&mut self) {
+        if self.run_active() {
+            return;
+        }
+        let Some(id) = self.selected_section.take() else {
+            return;
+        };
+        if self.workflow.remove_section(id) {
+            self.mark_dirty();
+        }
+    }
+
+    fn set_start_input_kind(&mut self, id: NodeId, index: usize, kind: StartInputKind) {
+        let declared = match self.workflow.nodes.get(&id) {
+            Some(node) => match &node.kind {
+                NodeKind::Start(definition) => definition
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .any(|(at, input)| at != index && input.kind == kind),
+                _ => return,
+            },
+            None => return,
+        };
+        if declared {
+            self.push_error(format!("Start already has a {} input", kind.label()));
+            return;
+        }
+        self.edit_node_kind(id, move |node_kind| {
+            if let NodeKind::Start(definition) = node_kind {
+                if let Some(input) = definition.inputs.get_mut(index) {
+                    input.kind = kind;
+                }
+            }
+        });
+    }
+
     fn delete_selected(&mut self) {
         if self.run_active() {
             return;
@@ -1233,7 +1574,9 @@ impl Forseti {
                 }
                 self.mark_dirty();
             }
+            return;
         }
+        self.delete_selected_section();
     }
 
     fn duplicate_selected(&mut self) {
@@ -1342,6 +1685,7 @@ pub fn boot() -> (Forseti, Task<Message>) {
         dirty: false,
         selected_node: None,
         selected_edge: None,
+        selected_section: None,
         library: catalog,
         library_read_only: read_only,
         library_error: error,
@@ -1387,6 +1731,9 @@ pub fn boot() -> (Forseti, Task<Message>) {
         refresh_in_flight: false,
         attached_run: None,
         chat_draft: String::new(),
+        conversation: None,
+        conversation_draft: String::new(),
+        conversation_attachments: Vec::new(),
         comment_draft: String::new(),
         selected_review: None,
         review_anchor: None,
@@ -1453,6 +1800,7 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
         Message::CanvasClearSelection => {
             app.selected_node = None;
             app.selected_edge = None;
+            app.selected_section = None;
             app.bump_canvas();
             Task::none()
         }
@@ -1498,32 +1846,159 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
             app.bump_canvas();
             Task::none()
         }
+        Message::AddSection => {
+            if app.run_active() {
+                return Task::none();
+            }
+            let rect = app.new_section_rect();
+            let id = app.workflow.add_section("Section", rect);
+            app.selected_section = Some(id);
+            app.selected_node = None;
+            app.selected_edge = None;
+            app.mark_dirty();
+            Task::none()
+        }
+        Message::CanvasSelectSection(id) => {
+            app.selected_section = Some(id);
+            app.selected_node = None;
+            app.selected_edge = None;
+            Task::none()
+        }
+        Message::CanvasMoveSection { id, position } => {
+            app.edit_section(id, |workflow, id| workflow.move_section(id, position));
+            Task::none()
+        }
+        Message::CanvasResizeSection { id, rect } => {
+            app.edit_section(id, |workflow, id| workflow.set_section_rect(id, rect));
+            Task::none()
+        }
+        Message::SetSectionName(id, name) => {
+            app.edit_section(id, |workflow, id| workflow.set_section_name(id, &name));
+            Task::none()
+        }
+        Message::FitSectionToContents(id) => {
+            let rect = app.section_contents_rect(id);
+            if let Some(rect) = rect {
+                app.edit_section(id, |workflow, id| workflow.set_section_rect(id, rect));
+            }
+            Task::none()
+        }
+        Message::DeleteSelectedSection => {
+            app.delete_selected_section();
+            Task::none()
+        }
+        Message::SetStartSource(id, source) => {
+            app.edit_node_kind(id, move |kind| {
+                if let NodeKind::Start(definition) = kind {
+                    definition.source = source;
+                }
+            });
+            Task::none()
+        }
+        Message::AddStartInput(id) => {
+            let used = match app.workflow.nodes.get(&id) {
+                Some(node) => match &node.kind {
+                    NodeKind::Start(definition) => definition
+                        .inputs
+                        .iter()
+                        .map(|input| input.kind)
+                        .collect::<Vec<_>>(),
+                    _ => return Task::none(),
+                },
+                None => return Task::none(),
+            };
+            let Some(kind) = StartInputKind::ALL
+                .into_iter()
+                .find(|kind| !used.contains(kind))
+            else {
+                app.push_error("Start takes one input of each kind");
+                return Task::none();
+            };
+            app.edit_node_kind(id, move |node_kind| {
+                if let NodeKind::Start(definition) = node_kind {
+                    definition.inputs.push(StartInput {
+                        kind,
+                        name: kind.default_name().to_owned(),
+                        required: false,
+                    });
+                }
+            });
+            Task::none()
+        }
+        Message::RemoveStartInput(id, index) => {
+            app.edit_node_kind(id, move |kind| {
+                if let NodeKind::Start(definition) = kind {
+                    if index < definition.inputs.len() {
+                        definition.inputs.remove(index);
+                    }
+                }
+            });
+            Task::none()
+        }
+        Message::SetStartInputName(id, index, name) => {
+            app.edit_node_kind(id, move |kind| {
+                if let NodeKind::Start(definition) = kind {
+                    if let Some(input) = definition.inputs.get_mut(index) {
+                        input.name = name;
+                    }
+                }
+            });
+            Task::none()
+        }
+        Message::SetStartInputKind(id, index, kind) => {
+            app.set_start_input_kind(id, index, kind);
+            Task::none()
+        }
+        Message::SetStartInputRequired(id, index, required) => {
+            app.edit_node_kind(id, move |kind| {
+                if let NodeKind::Start(definition) = kind {
+                    if let Some(input) = definition.inputs.get_mut(index) {
+                        input.required = required;
+                    }
+                }
+            });
+            Task::none()
+        }
+        Message::SetEndTarget(id, target) => {
+            app.edit_node_kind(id, move |kind| {
+                if let NodeKind::End(definition) = kind {
+                    definition.target = target;
+                }
+            });
+            Task::none()
+        }
         Message::CanvasFit => {
-            if !app.workflow.nodes.is_empty() {
-                let min_x = app
-                    .workflow
-                    .nodes
-                    .values()
-                    .map(|node| node.position.x)
-                    .fold(f32::INFINITY, f32::min);
-                let min_y = app
-                    .workflow
-                    .nodes
-                    .values()
-                    .map(|node| node.position.y)
-                    .fold(f32::INFINITY, f32::min);
-                let max_x = app
-                    .workflow
-                    .nodes
-                    .values()
-                    .map(|node| node.position.x + ui::canvas::NODE_WIDTH)
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let max_y = app
-                    .workflow
-                    .nodes
-                    .values()
-                    .map(|node| node.position.y + ui::canvas::NODE_HEIGHT)
-                    .fold(f32::NEG_INFINITY, f32::max);
+            let mut min_x = app
+                .workflow
+                .nodes
+                .values()
+                .map(|node| node.position.x)
+                .fold(f32::INFINITY, f32::min);
+            let mut min_y = app
+                .workflow
+                .nodes
+                .values()
+                .map(|node| node.position.y)
+                .fold(f32::INFINITY, f32::min);
+            let mut max_x = app
+                .workflow
+                .nodes
+                .values()
+                .map(|node| node.position.x + ui::canvas::NODE_WIDTH)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut max_y = app
+                .workflow
+                .nodes
+                .values()
+                .map(|node| node.position.y + ui::canvas::NODE_HEIGHT)
+                .fold(f32::NEG_INFINITY, f32::max);
+            for section in app.workflow.sections.values() {
+                min_x = min_x.min(section.rect.x);
+                min_y = min_y.min(section.rect.y);
+                max_x = max_x.max(section.rect.x + section.rect.width);
+                max_y = max_y.max(section.rect.y + section.rect.height);
+            }
+            if !app.workflow.nodes.is_empty() || !app.workflow.sections.is_empty() {
                 let width = (max_x - min_x).max(1.0);
                 let height = (max_y - min_y).max(1.0);
                 let zoom = (800.0 / width).min(450.0 / height).clamp(0.25, 2.5);
@@ -1683,6 +2158,30 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
             app.confirm_discard = false;
             app.pending_action = None;
             app.save_intent = None;
+            Task::none()
+        }
+        Message::ConversationDraft(value) => {
+            app.conversation_draft = value;
+            Task::none()
+        }
+        Message::ConversationAttach(kind) => app.request_attachment(kind),
+        Message::ConversationAttachFinished(kind, Some(path)) => {
+            app.conversation_attachments
+                .retain(|(existing, _)| *existing != kind);
+            app.conversation_attachments.push((kind, path));
+            Task::none()
+        }
+        Message::ConversationAttachFinished(_, None) => Task::none(),
+        Message::ConversationRemoveAttachment(kind) => {
+            app.conversation_attachments
+                .retain(|(existing, _)| *existing != kind);
+            Task::none()
+        }
+        Message::SendConversationMessage => app.send_conversation_message(),
+        Message::NewConversation => {
+            app.conversation = None;
+            app.conversation_draft.clear();
+            app.conversation_attachments.clear();
             Task::none()
         }
         Message::SetNodeTitle(id, title) => {
@@ -2647,6 +3146,7 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
         }
         Message::PumpFinished => {
             app.refresh_in_flight = false;
+            app.reload_conversation();
             app.refresh_runtime()
         }
         Message::RuntimeRefreshed(result) => {
@@ -3280,7 +3780,7 @@ fn is_output(kind: &NodeKind) -> bool {
             | NodeKind::CodeOutput { .. }
             | NodeKind::ImageOutput
             | NodeKind::MediaOutput
-            | NodeKind::AgentOutput
+            | NodeKind::End(_)
     )
 }
 
@@ -3429,8 +3929,8 @@ mod tests {
             },
             NodeKind::ImageOutput,
             NodeKind::MediaOutput,
-            NodeKind::AgentInput,
-            NodeKind::AgentOutput,
+            NodeKind::Start(crate::model::StartDefinition::default()),
+            NodeKind::End(crate::model::EndDefinition::default()),
             NodeKind::WorkflowTool(crate::model::WorkflowToolDefinition::default()),
         ];
         for kind in kinds {
@@ -3452,6 +3952,92 @@ mod tests {
             }],
         });
         app.run_status = AppRunStatus::Waiting;
+        let _ = ui::view(&app);
+    }
+
+    #[test]
+    fn view_builds_for_section_start_end_and_conversation() {
+        let mut workflow = Workflow::default();
+        let start = workflow.add_node(
+            NodeKind::Start(crate::model::StartDefinition {
+                source: StartSource::Chat,
+                inputs: vec![
+                    crate::model::StartInput {
+                        kind: StartInputKind::Text,
+                        name: "prompt".into(),
+                        required: true,
+                    },
+                    crate::model::StartInput {
+                        kind: StartInputKind::File,
+                        name: "document".into(),
+                        required: false,
+                    },
+                ],
+            }),
+            Point { x: 40.0, y: 40.0 },
+            None,
+        );
+        let end = workflow.add_node(
+            NodeKind::End(crate::model::EndDefinition {
+                target: EndTarget::Chat,
+            }),
+            Point { x: 460.0, y: 40.0 },
+            None,
+        );
+        workflow
+            .connect(start, PortId::Out, end, PortId::In)
+            .expect("connect");
+        let section = workflow.add_section(
+            "prepare",
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        workflow.validate().expect("valid workflow");
+
+        let mut app = app_for_test(workflow);
+        app.selected_section = Some(section);
+        app.selected_node = None;
+        let _ = ui::view(&app);
+        app.selected_section = None;
+        app.selected_node = Some(start);
+        let _ = ui::view(&app);
+        app.selected_node = Some(end);
+        let _ = ui::view(&app);
+
+        let run_id = RunId(uuid::Uuid::nil());
+        app.conversation = Some(ConversationRecord {
+            format_version: crate::conversation::CONVERSATION_FORMAT_VERSION,
+            id: crate::conversation::ConversationId(1),
+            workflow_path: Some(PathBuf::from("/tmp/original.forseti.json")),
+            title: "original".into(),
+            created_at_ms: 0,
+            revision: 2,
+            messages: vec![
+                ConversationMessage {
+                    author: crate::task::MessageAuthor::User,
+                    body: "summarise this".into(),
+                    timestamp_ms: 1,
+                    run_id,
+                    node_id: None,
+                    attachments: vec![(StartInputKind::File, PathBuf::from("/tmp/document.pdf"))],
+                },
+                ConversationMessage {
+                    author: crate::task::MessageAuthor::Agent,
+                    body: "here is the summary".into(),
+                    timestamp_ms: 2,
+                    run_id,
+                    node_id: Some(end),
+                    attachments: Vec::new(),
+                },
+            ],
+        });
+        app.conversation_draft = "next question".into();
+        app.conversation_attachments
+            .push((StartInputKind::File, PathBuf::from("/tmp/document.pdf")));
         let _ = ui::view(&app);
     }
 
@@ -3612,6 +4198,73 @@ mod tests {
     }
 
     #[test]
+    fn conversation_turn_requires_its_inputs_and_starts_one_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut app, _) = boot();
+        app.store = Some(Store::open(dir.path().join("ui.redb")).expect("store"));
+        let mut workflow = Workflow::default();
+        workflow.policy = crate::model::WorkflowPolicy::legacy_allow();
+        let start = workflow.add_node(
+            NodeKind::Start(crate::model::StartDefinition {
+                source: StartSource::Chat,
+                inputs: vec![crate::model::StartInput {
+                    kind: StartInputKind::Text,
+                    name: "prompt".into(),
+                    required: true,
+                }],
+            }),
+            Point::default(),
+            None,
+        );
+        let end = workflow.add_node(
+            NodeKind::End(crate::model::EndDefinition {
+                target: EndTarget::Chat,
+            }),
+            Point { x: 320.0, y: 0.0 },
+            None,
+        );
+        workflow
+            .connect(start, PortId::Out, end, PortId::In)
+            .expect("connect");
+        app.replace_workflow(workflow, Some(dir.path().join("workflow.forseti.json")));
+
+        let _ = update(&mut app, Message::SendConversationMessage);
+        assert!(app.conversation.is_none());
+        assert!(app.errors[0].contains("Start requires the prompt input"));
+        assert!(
+            app.store
+                .as_ref()
+                .expect("store")
+                .list_runs()
+                .expect("runs")
+                .is_empty()
+        );
+
+        app.conversation_draft = "hello".into();
+        let _ = update(&mut app, Message::SendConversationMessage);
+        assert!(app.conversation_draft.is_empty());
+        let conversation = app.conversation.clone().expect("conversation");
+        assert_eq!(conversation.messages.len(), 1);
+        assert_eq!(
+            conversation.messages[0].author,
+            crate::task::MessageAuthor::User
+        );
+        assert_eq!(conversation.messages[0].body, "hello");
+        assert!(conversation.messages[0].node_id.is_none());
+        let runs = app
+            .store
+            .as_ref()
+            .expect("store")
+            .list_runs()
+            .expect("runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].conversation, Some(conversation.id));
+        assert_eq!(conversation.messages[0].run_id, runs[0].id);
+        assert_eq!(app.selected_run, Some(runs[0].id));
+        assert!(app.run_active());
+    }
+
+    #[test]
     fn failed_library_save_keeps_prior_catalog() {
         let (mut app, _) = boot();
         let before = app.library.file().clone();
@@ -3629,10 +4282,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_boundary_child_gate_is_visible_and_view_builds() {
+    async fn end_child_gate_is_visible_and_view_builds() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = Workflow::default();
-        let input = child.add_node(NodeKind::AgentInput, Point::default(), None);
+        let input = child.add_node(
+            NodeKind::Start(crate::model::StartDefinition::default()),
+            Point::default(),
+            None,
+        );
         let gate = child.add_node(
             NodeKind::HumanGate {
                 instructions: "release the result".into(),
@@ -3641,7 +4298,11 @@ mod tests {
             Point { x: 160.0, y: 0.0 },
             None,
         );
-        let output = child.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
+        let output = child.add_node(
+            NodeKind::End(crate::model::EndDefinition::default()),
+            Point { x: 320.0, y: 0.0 },
+            None,
+        );
         child.connect(input, PortId::Out, gate, PortId::In).unwrap();
         child
             .connect(gate, PortId::Approved, output, PortId::In)
@@ -3653,7 +4314,10 @@ mod tests {
         let runner = Runner::new_callable(
             child.clone(),
             dir.path().to_path_buf(),
-            "release this".into(),
+            StartValues {
+                text: Some("release this".to_owned()),
+                ..StartValues::default()
+            },
         )
         .unwrap();
         let child_run = store

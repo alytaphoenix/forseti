@@ -9,7 +9,7 @@ use crate::{
     dispatch::{RunServices, ToolDispatcher},
     external::{ExternalRuntime, PumpResult},
     files,
-    model::{AgentTool, RunId, Workflow, WorkflowToolDefinition},
+    model::{AgentTool, RunId, StartValues, Workflow, WorkflowToolDefinition},
     run::{NodeStatus, Runner},
     store::{CallRecord, RunLifecycle, RunRecord, Store, WorkflowCallParent},
     tool::CommandResult,
@@ -92,14 +92,9 @@ pub async fn execute(
         Ok(resolved) => resolved,
         Err(error) => return failure(error),
     };
-    let input = match call.arguments.get("input") {
-        Some(serde_json::Value::String(input)) => input.clone(),
-        _ => {
-            return failure(format!(
-                "workflow tool {} requires a string \"input\" argument",
-                definition.name
-            ));
-        }
+    let start_values = match start_values_from(definition, &call.arguments) {
+        Ok(values) => values,
+        Err(message) => return failure(message),
     };
     let mut visited: BTreeSet<RunId> = BTreeSet::new();
     let mut depth = 0usize;
@@ -133,7 +128,7 @@ pub async fn execute(
     let runner = match Runner::new_callable(
         resolved.workflow.clone(),
         resolved.working_dir.clone(),
-        input,
+        start_values,
     ) {
         Ok(runner) => runner,
         Err(error) => {
@@ -199,12 +194,7 @@ pub async fn execute(
             .ok()
             .and_then(|child| child.external_runner)
             .and_then(|runner| runner.agent_output())
-            .ok_or_else(|| {
-                format!(
-                    "workflow tool {} produced no Out To Agent output",
-                    definition.name
-                )
-            }),
+            .ok_or_else(|| format!("workflow tool {} produced no End output", definition.name)),
         RunLifecycle::Failed => {
             let diagnostics = store
                 .load_run(child.id)
@@ -256,6 +246,55 @@ pub async fn execute(
         },
         Err(message) => failure(message),
     }
+}
+
+/// Tool arguments become the run's Start inputs: `input` as text, `file` and
+/// `image` as absolute paths, `data` as JSON handed on as text.
+fn start_values_from(
+    definition: &WorkflowToolDefinition,
+    arguments: &serde_json::Value,
+) -> Result<StartValues, String> {
+    let name = definition.name.as_str();
+    let text = match arguments.get("input") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(_) => {
+            return Err(format!(
+                "workflow tool {name} requires a string \"input\" argument"
+            ));
+        }
+    };
+    let path = |key: &str| match arguments.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) if !value.trim().is_empty() => {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                Ok(Some(path))
+            } else {
+                Err(format!(
+                    "workflow tool {name} requires an absolute path for \"{key}\""
+                ))
+            }
+        }
+        Some(_) => Err(format!(
+            "workflow tool {name} requires a string \"{key}\" argument"
+        )),
+    };
+    let values = StartValues {
+        text,
+        file: path("file")?,
+        image: path("image")?,
+        json: arguments
+            .get("data")
+            .filter(|data| !data.is_null())
+            .cloned(),
+    };
+    if values.is_empty() {
+        return Err(format!(
+            "workflow tool {name} requires at least one of \"input\", \"file\", \"image\", \"data\""
+        ));
+    }
+    Ok(values)
 }
 
 fn failed_diagnostics(runner: &Runner) -> Vec<String> {

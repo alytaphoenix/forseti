@@ -16,6 +16,34 @@ Forseti governs tool side effects routed through its broker. It does not contain
 - Human gates and tool approval consoles with exact arguments and matched rules.
 - Durable audit history for chat, review, delegation, approvals, execution, and completion.
 
+## Workflow boundaries and sections
+
+Every workflow has exactly one **Start** and one **End** — or neither, for graphs
+that are only ever run by hand.
+
+- **Start** is addressed either to an external agent or to chat, and declares up to
+  four typed inputs — Text, File, Image, JSON. Each declared input is an output port
+  on the block, so only the values a workflow actually declares reach its blocks.
+- **End** uses the same channel as its Start and carries one text input: that is what
+  leaves the workflow.
+- An agent invokes a callable workflow through a `Workflow Tool` with `input` (text),
+  `file` / `image` (absolute paths, read into text up to 16 MiB) or `data` (a JSON
+  object), matching the Start's declared inputs.
+- A workflow addressed to chat gets a conversation in the Input panel: one message is
+  one new run, attachments fill the Start's file/image/JSON inputs, and the chat `End`
+  posts its text back as the answer. There is no message queue — send the next turn
+  when the run finishes.
+- **Sections** are named frames on the canvas (drag an empty canvas to draw one, or use
+  **Section** in the canvas header). Membership is geometric: a block belongs to the
+  section whose frame holds its centre, and a block inside two frames is a validation
+  error. A section is an execution unit — it starts only once every section that feeds
+  it is finished, and a skipped section releases the blocks that waited on it. The
+  sidebar outline, the Output tabs and the run order all follow the sections. Deleting a
+  frame keeps its blocks.
+
+Workflow files are version 4. Versions 1–3 open unchanged; a legacy `In From Agent` or
+`Out to Agent` block becomes a `Start` or `End` and is written back in v4 on save.
+
 ## Screenshots
 
 Workflow editor with a Chat → External MCP Agent → Text Output graph and an attached echo tool:
@@ -108,12 +136,13 @@ The test suite covers workflow migration, policy precedence, broker denial witho
 
 Key modules:
 
-- `src/model.rs` — versioned workflow, policy, groups, and review settings
+- `src/model.rs` — versioned workflow, sections, policy, groups, and review settings
 - `src/run.rs` — deterministic graph runner and group waits
 - `src/external.rs` — durable external runtime, leases, task/group scheduling
 - `src/broker.rs` — the single production policy/approval/process path
 - `src/store.rs` — redb records, CAS revisions, audit events
+- `src/conversation.rs` — human conversation records: one message per run
 - `src/review.rs` — plan/diff versions, anchors, and git capture
 - `src/mcp.rs` — per-agent MCP server
 - `src/sdk.rs` — Rust MCP client
-- `src/ui/` — workflow, chat, review, policy, and activity surfaces
+- `src/ui/` — canvas (sections, edges, blocks), workflow, chat, review, policy, and activity surfaces

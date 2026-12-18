@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod app;
 pub mod broker;
+pub mod conversation;
 pub mod dispatch;
 pub mod external;
 pub mod files;

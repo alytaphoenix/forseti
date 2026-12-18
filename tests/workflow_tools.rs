@@ -6,9 +6,10 @@ use forseti::{
     external::{ExternalError, ExternalRuntime, PumpResult},
     files,
     model::{
-        AgentDefinition, AgentMode, AgentTool, CodeStageDefinition, DefaultEffect, GroupFlow,
-        HumanGateParameter, NodeId, NodeKind, Point, PortId, Predicate, ReviewRequirements, RunId,
-        StartPolicy, Workflow, WorkflowPolicy, WorkflowToolDefinition,
+        AgentDefinition, AgentMode, AgentTool, CodeStageDefinition, DefaultEffect, EndDefinition,
+        GroupFlow, HumanGateParameter, NodeId, NodeKind, Point, PortId, Predicate,
+        ReviewRequirements, RunId, StartDefinition, StartInput, StartInputKind, StartPolicy,
+        StartSource, Workflow, WorkflowPolicy, WorkflowToolDefinition,
     },
     run::Runner,
     store::{CallStatus, RunLifecycle, Store, StoreError},
@@ -17,7 +18,11 @@ use forseti::{
 
 fn child_workflow() -> Workflow {
     let mut workflow = Workflow::default();
-    let input = workflow.add_node(NodeKind::AgentInput, Point::default(), None);
+    let input = workflow.add_node(
+        NodeKind::Start(StartDefinition::default()),
+        Point::default(),
+        None,
+    );
     let conditional = workflow.add_node(
         NodeKind::Conditional {
             predicate: Predicate::Contains("keep".into()),
@@ -25,7 +30,11 @@ fn child_workflow() -> Workflow {
         Point { x: 160.0, y: 0.0 },
         None,
     );
-    let output = workflow.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
+    let output = workflow.add_node(
+        NodeKind::End(EndDefinition::default()),
+        Point { x: 320.0, y: 0.0 },
+        None,
+    );
     workflow
         .connect(input, PortId::Out, conditional, PortId::In)
         .unwrap();
@@ -37,7 +46,11 @@ fn child_workflow() -> Workflow {
 
 fn gated_child_workflow() -> (Workflow, NodeId) {
     let mut workflow = Workflow::default();
-    let input = workflow.add_node(NodeKind::AgentInput, Point::default(), None);
+    let input = workflow.add_node(
+        NodeKind::Start(StartDefinition::default()),
+        Point::default(),
+        None,
+    );
     let gate = workflow.add_node(
         NodeKind::HumanGate {
             instructions: "release the result".into(),
@@ -46,7 +59,11 @@ fn gated_child_workflow() -> (Workflow, NodeId) {
         Point { x: 160.0, y: 0.0 },
         None,
     );
-    let output = workflow.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
+    let output = workflow.add_node(
+        NodeKind::End(EndDefinition::default()),
+        Point { x: 320.0, y: 0.0 },
+        None,
+    );
     workflow
         .connect(input, PortId::Out, gate, PortId::In)
         .unwrap();
@@ -56,14 +73,18 @@ fn gated_child_workflow() -> (Workflow, NodeId) {
     (workflow, gate)
 }
 
-/// Exit status picks the branch: both routes reach the single AgentOutput, so the
-/// caller sees exactly the payload of the branch that ran.
+/// Exit status picks the branch: both routes reach the single End, so the caller
+/// sees exactly the payload of the branch that ran.
 const ROUTER_SCRIPT: &str =
     r#"input=$(cat); case "$input" in *pass*) printf approved;; *) printf rejected; exit 1;; esac"#;
 
 fn router_child_workflow() -> Workflow {
     let mut workflow = Workflow::default();
-    let input = workflow.add_node(NodeKind::AgentInput, Point::default(), None);
+    let input = workflow.add_node(
+        NodeKind::Start(StartDefinition::default()),
+        Point::default(),
+        None,
+    );
     let router = workflow.add_node(
         NodeKind::CodeStage(CodeStageDefinition {
             program: "/bin/sh".into(),
@@ -73,7 +94,11 @@ fn router_child_workflow() -> Workflow {
         Point { x: 160.0, y: 0.0 },
         None,
     );
-    let output = workflow.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
+    let output = workflow.add_node(
+        NodeKind::End(EndDefinition::default()),
+        Point { x: 320.0, y: 0.0 },
+        None,
+    );
     workflow
         .connect(input, PortId::Out, router, PortId::In)
         .unwrap();
@@ -123,7 +148,11 @@ async fn workflow_tool_child_routes_on_code_stage_exit_status() {
 
 fn answered_gate_child_workflow() -> (Workflow, NodeId) {
     let mut workflow = Workflow::default();
-    let input = workflow.add_node(NodeKind::AgentInput, Point::default(), None);
+    let input = workflow.add_node(
+        NodeKind::Start(StartDefinition::default()),
+        Point::default(),
+        None,
+    );
     let gate = workflow.add_node(
         NodeKind::HumanGate {
             instructions: "release the result".into(),
@@ -143,7 +172,11 @@ fn answered_gate_child_workflow() -> (Workflow, NodeId) {
         Point { x: 160.0, y: 0.0 },
         None,
     );
-    let output = workflow.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
+    let output = workflow.add_node(
+        NodeKind::End(EndDefinition::default()),
+        Point { x: 320.0, y: 0.0 },
+        None,
+    );
     workflow
         .connect(input, PortId::Out, gate, PortId::In)
         .unwrap();
@@ -358,7 +391,7 @@ async fn wait_for_child_gate(store: &Store, parent: RunId) -> forseti::store::Ru
 }
 
 #[tokio::test]
-async fn workflow_tool_call_returns_child_agent_output() {
+async fn workflow_tool_call_returns_child_end_output() {
     let dir = tempfile::tempdir().unwrap();
     let child_path = dir.path().join("child.forseti.json");
     files::save_workflow(&child_path, &child_workflow()).unwrap();
@@ -503,7 +536,7 @@ async fn workflow_tool_invalid_boundary_is_a_call_error() {
         node.get("kind")
             .and_then(|kind| kind.get("kind"))
             .and_then(|kind| kind.as_str())
-            != Some("agent_input")
+            != Some("start")
     });
     broken["edges"] = serde_json::json!([]);
     std::fs::write(
@@ -701,7 +734,11 @@ async fn workflow_tool_failed_child_is_a_call_error() {
     let dir = tempfile::tempdir().unwrap();
     let child_path = dir.path().join("child.forseti.json");
     let mut child = Workflow::default();
-    let input = child.add_node(NodeKind::AgentInput, Point::default(), None);
+    let input = child.add_node(
+        NodeKind::Start(StartDefinition::default()),
+        Point::default(),
+        None,
+    );
     let failing = child.add_node(
         NodeKind::Media {
             path: dir.path().join("missing-media.bin"),
@@ -709,7 +746,11 @@ async fn workflow_tool_failed_child_is_a_call_error() {
         Point { x: 160.0, y: 0.0 },
         None,
     );
-    let output = child.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
+    let output = child.add_node(
+        NodeKind::End(EndDefinition::default()),
+        Point { x: 320.0, y: 0.0 },
+        None,
+    );
     let sink = child.add_node(NodeKind::MediaOutput, Point { x: 320.0, y: 160.0 }, None);
     child
         .connect(input, PortId::Out, output, PortId::In)
@@ -738,4 +779,193 @@ async fn workflow_tool_failed_child_is_a_call_error() {
     let children = child_runs(&store, run_id);
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].lifecycle, RunLifecycle::Failed);
+}
+
+/// Start hands each declared input to its own port: the gate passes every value
+/// into a Code Stage, whose standard input shows what crossed the boundary.
+const TYPED_STAGE_SCRIPT: &str = r#"input=$(cat)
+printf '%s\n' "$input" | while IFS= read -r line; do
+  case "$line" in
+    *.txt) printf 'doc='; cat "$line"; printf '\n';;
+    *.png) printf 'shot=%s\n' "$line";;
+    *) printf '%s\n' "$line";;
+  esac
+done"#;
+
+fn typed_child_workflow() -> (Workflow, NodeId) {
+    let mut workflow = Workflow::default();
+    let start = workflow.add_node(
+        NodeKind::Start(StartDefinition {
+            source: StartSource::ExternalAgent,
+            inputs: vec![
+                StartInput {
+                    kind: StartInputKind::Text,
+                    name: "note".into(),
+                    required: false,
+                },
+                StartInput {
+                    kind: StartInputKind::File,
+                    name: "doc".into(),
+                    required: true,
+                },
+                StartInput {
+                    kind: StartInputKind::Image,
+                    name: "shot".into(),
+                    required: true,
+                },
+                StartInput {
+                    kind: StartInputKind::Json,
+                    name: "meta".into(),
+                    required: true,
+                },
+            ],
+        }),
+        Point::default(),
+        None,
+    );
+    let gate = workflow.add_node(
+        NodeKind::HumanGate {
+            instructions: "release the typed inputs".into(),
+            parameters: Vec::new(),
+        },
+        Point { x: 160.0, y: 0.0 },
+        None,
+    );
+    let stage = workflow.add_node(
+        NodeKind::CodeStage(CodeStageDefinition {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), TYPED_STAGE_SCRIPT.into()],
+            ..CodeStageDefinition::default()
+        }),
+        Point { x: 320.0, y: 0.0 },
+        None,
+    );
+    let output = workflow.add_node(
+        NodeKind::End(EndDefinition::default()),
+        Point { x: 480.0, y: 0.0 },
+        None,
+    );
+    for port in [PortId::Out, PortId::File, PortId::Image, PortId::Data] {
+        workflow.connect(start, port, gate, PortId::In).unwrap();
+    }
+    workflow
+        .connect(gate, PortId::Approved, stage, PortId::In)
+        .unwrap();
+    workflow
+        .connect(stage, PortId::Out, output, PortId::In)
+        .unwrap();
+    (workflow, gate)
+}
+
+#[tokio::test]
+async fn workflow_tool_passes_typed_start_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("doc.txt");
+    std::fs::write(&doc, b"DOC-BODY-42").unwrap();
+    let shot = dir.path().join("shot.png");
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 200, 0, 255]))
+        .save(&shot)
+        .unwrap();
+
+    let child_path = dir.path().join("typed.forseti.json");
+    let (child, gate) = typed_child_workflow();
+    files::save_workflow(&child_path, &child).unwrap();
+    let (store, run_id) = start_parent(parent_workflow(&child_path, true), None, dir.path()).await;
+    let task = active_task(&store, run_id).await;
+
+    let data = serde_json::json!({"risk": "high", "attempts": 2});
+    let call = invocation(
+        run_id,
+        &task,
+        workflow_tool(&child_path),
+        serde_json::json!({
+            "input": "note body",
+            "file": doc.display().to_string(),
+            "image": shot.display().to_string(),
+            "data": data,
+        }),
+    );
+    let dispatch_store = store.clone();
+    let spawned = tokio::spawn(async move { Broker::new(dispatch_store).dispatch(call).await });
+
+    let child_run = wait_for_child_gate(&store, run_id).await;
+    let child_id = child_run.id;
+    let runtime = ExternalRuntime::new(
+        store.clone(),
+        RunServices {
+            run_id: child_id,
+            dispatcher: Arc::new(Broker::new(store.clone())),
+        },
+    );
+    runtime
+        .resolve_human(child_id, gate, true, BTreeMap::new())
+        .await
+        .expect("the typed values gate resolves");
+
+    let result = tokio::time::timeout(Duration::from_secs(20), spawned)
+        .await
+        .expect("dispatch settles")
+        .expect("dispatch task");
+    assert!(!result.is_error, "{}", result.content);
+    assert!(
+        result.content.contains("note body"),
+        "the text input crossed: {}",
+        result.content
+    );
+    assert!(
+        result.content.contains("DOC-BODY-42"),
+        "the file input reached the stage as a path to the bytes Start read: {}",
+        result.content
+    );
+    assert!(
+        result.content.contains(&format!("shot={}", shot.display())),
+        "the image input crossed as an image value, not as raw bytes: {}",
+        result.content
+    );
+    assert!(
+        result.content.contains(&data.to_string()),
+        "the JSON input crossed as text: {}",
+        result.content
+    );
+    assert_eq!(child_runs(&store, run_id).len(), 1);
+
+    let broker = Broker::new(store.clone());
+    let relative = invocation(
+        run_id,
+        &task,
+        workflow_tool(&child_path),
+        serde_json::json!({"file": "doc.txt"}),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(10), broker.dispatch(relative))
+        .await
+        .expect("relative path call settles");
+    assert!(result.is_error, "{}", result.content);
+    assert!(
+        result
+            .content
+            .contains(r#"requires an absolute path for "file""#),
+        "{}",
+        result.content
+    );
+
+    let empty = invocation(
+        run_id,
+        &task,
+        workflow_tool(&child_path),
+        serde_json::json!({}),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(10), broker.dispatch(empty))
+        .await
+        .expect("empty arguments call settles");
+    assert!(result.is_error, "{}", result.content);
+    assert!(
+        result.content.contains("requires at least one of"),
+        "{}",
+        result.content
+    );
+    assert_eq!(
+        child_runs(&store, run_id).len(),
+        1,
+        "refused calls must not start child runs"
+    );
 }

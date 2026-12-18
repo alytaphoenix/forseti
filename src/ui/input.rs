@@ -1,11 +1,12 @@
 use iced::{
     Alignment, Element, Length,
-    widget::{column, container, row, scrollable, space, text, text_editor},
+    widget::{button, column, container, row, scrollable, space, text, text_editor, text_input},
 };
 
 use crate::{
     app::{BrowseKind, Forseti, Message, PathField, ScopeLimit},
-    model::{NodeKind, Value},
+    conversation::ConversationRecord,
+    model::{NodeKind, StartDefinition, StartInputKind, Value},
     run::PendingHuman,
     ui::style,
 };
@@ -44,6 +45,9 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
 
     if let Some(pending) = app.visible_pending_human() {
         content = content.push(human_gate(app, pending.1));
+    }
+    if let Some(start) = app.chat_start() {
+        content = content.push(conversation(app, app.conversation.as_ref(), &start));
     }
     for approval in &app.runtime_approvals {
         content = content.push(tool_approval(approval, app.selected_is_attached()));
@@ -372,6 +376,175 @@ fn tool_approval<'a>(
     .width(Length::Fill)
     .style(style::card_style)
     .into()
+}
+
+/// The human side of a chat-started workflow: the transcript of every turn
+/// (one turn is one run) and the composer that starts the next one.
+fn conversation<'a>(
+    app: &Forseti,
+    record: Option<&ConversationRecord>,
+    start: &StartDefinition,
+) -> Element<'a, Message> {
+    let active = app.run_active();
+    let draft = app.conversation_draft.as_str();
+    let attached = |kind: StartInputKind| {
+        app.conversation_attachments
+            .iter()
+            .find(|(attached, _)| *attached == kind)
+            .map(|(_, path)| path.clone())
+    };
+    let provided = |kind: StartInputKind| match kind {
+        StartInputKind::Text => !draft.trim().is_empty(),
+        _ => attached(kind).is_some(),
+    };
+    let can_send = !active
+        && start
+            .inputs
+            .iter()
+            .any(|input| provided(input.kind) || !input.required)
+        && start
+            .inputs
+            .iter()
+            .all(|input| !input.required || provided(input.kind));
+
+    let mut body = column![].spacing(style::SPACE_MD).width(Length::Fill);
+
+    let mut transcript = column![].spacing(style::SPACE_SM).width(Length::Fill);
+    match record {
+        None => {
+            transcript = transcript.push(
+                text("Send a message to start the first run of this workflow.")
+                    .size(style::TEXT_SECONDARY)
+                    .color(style::TEXT_DIM),
+            )
+        }
+        Some(record) => {
+            for message in &record.messages {
+                let author = match message.author {
+                    crate::task::MessageAuthor::User => "You",
+                    _ => "Workflow",
+                };
+                let mut turn = column![
+                    row![
+                        text(author)
+                            .size(style::TEXT_OVERLINE)
+                            .font(style::semibold())
+                            .color(style::TEXT_MUTED),
+                        text(format!("run {}", message.run_id.0))
+                            .size(style::TEXT_OVERLINE)
+                            .color(style::TEXT_DIM),
+                    ]
+                    .spacing(style::SPACE_SM),
+                    text(message.body.clone())
+                        .size(style::TEXT_BODY)
+                        .color(style::TEXT)
+                        .width(Length::Fill),
+                ]
+                .spacing(style::SPACE_XS);
+                for (kind, path) in &message.attachments {
+                    turn = turn.push(
+                        text(format!("{} · {}", kind.label(), path.display()))
+                            .size(style::TEXT_OVERLINE)
+                            .color(style::TEXT_DIM),
+                    );
+                }
+                transcript = transcript.push(
+                    container(turn)
+                        .padding(style::SPACE_MD)
+                        .width(Length::Fill)
+                        .style(style::card_style),
+                );
+            }
+        }
+    }
+    body = body.push(
+        scrollable(transcript)
+            .height(Length::Fixed(220.0))
+            .style(style::scrollable_style),
+    );
+
+    let summary = start
+        .inputs
+        .iter()
+        .map(|input| {
+            if input.required {
+                format!("{} ({})", input.name, input.kind.label())
+            } else {
+                format!("{} ({}, optional)", input.name, input.kind.label())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    if !summary.is_empty() {
+        body = body.push(
+            text(format!("Starts with {summary}"))
+                .size(style::TEXT_OVERLINE)
+                .color(style::TEXT_DIM),
+        );
+    }
+
+    let mut attachments = row![].spacing(style::SPACE_SM).align_y(Alignment::Center);
+    for input in &start.inputs {
+        if matches!(input.kind, StartInputKind::Text) {
+            continue;
+        }
+        let (label, message) = match attached(input.kind) {
+            Some(path) => (
+                format!(
+                    "{}: {}",
+                    input.kind.label(),
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                ),
+                Message::ConversationRemoveAttachment(input.kind),
+            ),
+            None => (
+                format!("Attach {}", input.kind.label()),
+                Message::ConversationAttach(input.kind),
+            ),
+        };
+        attachments = attachments.push(
+            button(text(label).size(style::TEXT_SECONDARY))
+                .padding(style::COMPACT_PADDING)
+                .style(if matches!(message, Message::ConversationAttach(_)) {
+                    style::ghost_button
+                } else {
+                    style::secondary_button
+                })
+                .on_press_maybe((!active).then_some(message)),
+        );
+    }
+    body = body.push(attachments);
+
+    body = body.push(
+        text_input("Send a message to this workflow…", draft)
+            .padding(style::BUTTON_PADDING)
+            .size(style::TEXT_BODY)
+            .style(style::field_style)
+            .on_input(Message::ConversationDraft)
+            .on_submit_maybe(can_send.then_some(Message::SendConversationMessage)),
+    );
+    body = body.push(
+        row![
+            button(text("Send").size(style::TEXT_BODY))
+                .padding(style::BUTTON_PADDING)
+                .style(style::primary_button)
+                .on_press_maybe(can_send.then_some(Message::SendConversationMessage)),
+            button(text("New thread").size(style::TEXT_BODY))
+                .padding(style::BUTTON_PADDING)
+                .style(style::ghost_button)
+                .on_press_maybe((!active).then_some(Message::NewConversation)),
+            space().width(Length::Fill),
+        ]
+        .spacing(style::SPACE_SM),
+    );
+
+    container(body)
+        .padding(style::SPACE_LG)
+        .width(Length::Fill)
+        .style(style::card_style)
+        .into()
 }
 
 fn card_with_header<'a>(

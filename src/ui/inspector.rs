@@ -9,13 +9,19 @@ use crate::{
         PathField, PredicateKind, ScopeLimit, StageField, ToolField,
     },
     model::{
-        FilePredicate, GithubPrAction, HttpMethod, JiraAction, LogicOperation, NodeKind, Predicate,
+        EndTarget, FilePredicate, GithubPrAction, HttpMethod, JiraAction, LogicOperation, NodeKind,
+        Predicate, SectionId, SectionStatus, StartInput, StartInputKind, StartSource,
     },
     run::NodeStatus,
     ui::style,
 };
 
 pub fn view(app: &Forseti) -> Element<'_, Message> {
+    if app.selected_node_value().is_none() {
+        if let Some(id) = app.selected_section {
+            return section_view(app, id);
+        }
+    }
     let Some(node) = app.selected_node_value() else {
         return container(
             container(style::empty_state(
@@ -1026,7 +1032,72 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 }));
         }
         NodeKind::TextOutput | NodeKind::ImageOutput | NodeKind::MediaOutput => {}
-        NodeKind::AgentInput | NodeKind::AgentOutput => {}
+        NodeKind::Start(definition) => {
+            configuration = configuration.push(
+                row![
+                    style::field_label("Started by"),
+                    choice_pill(
+                        "External agent",
+                        definition.source == StartSource::ExternalAgent,
+                        (!active)
+                            .then_some(Message::SetStartSource(id, StartSource::ExternalAgent)),
+                    ),
+                    choice_pill(
+                        "Chat",
+                        definition.source == StartSource::Chat,
+                        (!active).then_some(Message::SetStartSource(id, StartSource::Chat)),
+                    ),
+                ]
+                .spacing(style::SPACE_SM)
+                .align_y(Alignment::Center),
+            );
+            configuration = configuration.push(
+                text("Each input is one output port: text, file, image or JSON.")
+                    .size(style::TEXT_SECONDARY)
+                    .color(style::TEXT_DIM),
+            );
+            for (index, input) in definition.inputs.iter().enumerate() {
+                configuration = configuration.push(start_input_row(id, index, input, !active));
+            }
+            configuration = configuration.push(
+                button(text("Add input").size(style::TEXT_BODY))
+                    .padding(style::BUTTON_PADDING)
+                    .style(style::ghost_button)
+                    .on_press_maybe((!active).then_some(Message::AddStartInput(id))),
+            );
+        }
+        NodeKind::End(definition) => {
+            configuration = configuration.push(
+                row![
+                    style::field_label("Returns to"),
+                    choice_pill(
+                        "External agent",
+                        definition.target == EndTarget::ExternalAgent,
+                        (!active).then_some(Message::SetEndTarget(id, EndTarget::ExternalAgent)),
+                    ),
+                    choice_pill(
+                        "Chat",
+                        definition.target == EndTarget::Chat,
+                        (!active).then_some(Message::SetEndTarget(id, EndTarget::Chat)),
+                    ),
+                ]
+                .spacing(style::SPACE_SM)
+                .align_y(Alignment::Center),
+            );
+            let explanation = match definition.target {
+                EndTarget::ExternalAgent => {
+                    "The agent calling this workflow receives its text as the tool result."
+                }
+                EndTarget::Chat => {
+                    "The text is posted back into the conversation that sent the message."
+                }
+            };
+            configuration = configuration.push(
+                text(explanation)
+                    .size(style::TEXT_SECONDARY)
+                    .color(style::TEXT_MUTED),
+            );
+        }
         NodeKind::WorkflowTool(definition) => {
             let tool_name = app.draft_ref(id, "name").unwrap_or(&definition.name);
             configuration = configuration.push(input_row(
@@ -1051,9 +1122,11 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 active,
             ));
             configuration = configuration.push(
-                text("Argument schema: { \"input\": string }")
-                    .size(style::TEXT_SECONDARY)
-                    .color(style::TEXT_MUTED),
+                text(
+                    "The agent passes text, an absolute file path, an absolute image path or a JSON object.",
+                )
+                .size(style::TEXT_SECONDARY)
+                .color(style::TEXT_MUTED),
             );
         }
     }
@@ -1202,6 +1275,183 @@ fn section<'a>(title: &str, content: impl Into<Element<'a, Message>>) -> Element
         .spacing(style::SPACE_MD)
         .width(Length::Fill)
         .into()
+}
+
+/// One declared Start input: which kind of value it carries, what its block
+/// calls it, and whether the run may start without it.
+fn start_input_row(
+    id: crate::model::NodeId,
+    index: usize,
+    input: &StartInput,
+    enabled: bool,
+) -> Element<'_, Message> {
+    let mut kinds = row![].spacing(style::SPACE_XS);
+    for kind in StartInputKind::ALL {
+        kinds = kinds.push(choice_pill(
+            kind.label(),
+            input.kind == kind,
+            enabled.then_some(Message::SetStartInputKind(id, index, kind)),
+        ));
+    }
+    let name = style::field(input.kind.default_name(), &input.name).width(Length::Fill);
+    let name = if enabled {
+        name.on_input(move |value| Message::SetStartInputName(id, index, value))
+    } else {
+        name
+    };
+    column![
+        row![
+            kinds,
+            choice_pill(
+                "Required",
+                input.required,
+                enabled.then_some(Message::SetStartInputRequired(id, index, true)),
+            ),
+            choice_pill(
+                "Optional",
+                !input.required,
+                enabled.then_some(Message::SetStartInputRequired(id, index, false)),
+            ),
+            space().width(Length::Fill),
+            button(text("Remove").size(style::TEXT_SECONDARY))
+                .padding(style::BUTTON_PADDING)
+                .style(style::danger_button)
+                .on_press_maybe(enabled.then_some(Message::RemoveStartInput(id, index))),
+        ]
+        .spacing(style::SPACE_SM)
+        .align_y(Alignment::Center),
+        name,
+    ]
+    .spacing(style::SPACE_XS + 2.0)
+    .width(Length::Fill)
+    .into()
+}
+
+/// A section is an execution unit, so the inspector shows what it holds and
+/// where it sits in the order of frames, not per-edge wiring.
+fn section_view(app: &Forseti, id: SectionId) -> Element<'_, Message> {
+    let Some(frame) = app.workflow.sections.get(&id) else {
+        return container(
+            container(style::empty_state(
+                "Select a section",
+                "Choose a section frame on the canvas to configure it.",
+            ))
+            .padding(style::SPACE_LG)
+            .center_y(Length::Fill)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(style::INSPECTOR_WIDTH))
+        .height(Length::Fill)
+        .style(style::panel_style)
+        .into();
+    };
+    let active = app.run_active();
+    let members = app.workflow.section_members(id);
+    let upstream = app
+        .workflow
+        .upstream_sections(id)
+        .into_iter()
+        .filter_map(|section| app.workflow.sections.get(&section))
+        .map(|section| section.name.clone())
+        .collect::<Vec<_>>();
+    let status = app
+        .runner
+        .as_ref()
+        .map(|runner| runner.section_status(id))
+        .filter(|status| !matches!(status, SectionStatus::Pending));
+
+    let mut body = column![
+        style::section_title("Section"),
+        row![
+            style::kind_badge("Section"),
+            space().width(Length::Fill),
+            match status {
+                Some(status) => {
+                    style::status_badge(
+                        style::section_status_label(status),
+                        style::section_status_color(status),
+                    )
+                }
+                None => style::dot(style::TEXT_DIM, 8.0),
+            },
+        ]
+        .spacing(style::SPACE_SM)
+        .align_y(Alignment::Center),
+        input_row("Section name", &frame.name, !active, move |value| {
+            Message::SetSectionName(id, value)
+        }),
+    ]
+    .spacing(style::SPACE_MD)
+    .width(Length::Fill);
+
+    let mut member_list = column![].spacing(style::SPACE_XS).width(Length::Fill);
+    if members.is_empty() {
+        member_list = member_list.push(
+            text("No blocks inside this frame yet; drag a node so its centre is inside the frame.")
+                .size(style::TEXT_SECONDARY)
+                .color(style::TEXT_DIM),
+        );
+    }
+    for member in members {
+        let Some(node) = app.workflow.nodes.get(&member) else {
+            continue;
+        };
+        member_list = member_list.push(
+            button(text(node.title.clone()).size(style::TEXT_BODY))
+                .width(Length::Fill)
+                .padding([style::SPACE_XS, style::SPACE_MD])
+                .style(style::ghost_button)
+                .on_press_maybe((!active).then_some(Message::CanvasSelectNode(member))),
+        );
+    }
+    body = body.push(section("blocks", member_list));
+
+    let mut ordering = column![].spacing(style::SPACE_SM).width(Length::Fill);
+    ordering = ordering.push(
+        text("Every section feeding this one finishes before any of its blocks starts.")
+            .size(style::TEXT_SECONDARY)
+            .color(style::TEXT_MUTED),
+    );
+    ordering = ordering.push(
+        text(if upstream.is_empty() {
+            "No section feeds this one.".to_owned()
+        } else {
+            format!("Fed by: {}", upstream.join(", "))
+        })
+        .size(style::TEXT_SECONDARY)
+        .color(style::TEXT_MUTED),
+    );
+    body = body.push(section("execution", ordering));
+
+    body = body.push(
+        row![
+            button(text("Fit to contents").size(style::TEXT_BODY))
+                .padding(style::BUTTON_PADDING)
+                .style(style::secondary_button)
+                .on_press_maybe((!active).then_some(Message::FitSectionToContents(id))),
+            button(text("Delete section").size(style::TEXT_BODY))
+                .padding(style::BUTTON_PADDING)
+                .style(style::danger_button)
+                .on_press_maybe((!active).then_some(Message::DeleteSelectedSection)),
+        ]
+        .spacing(style::SPACE_SM),
+    );
+    body = body.push(
+        text("Deleting a section keeps its blocks: they become unsectioned.")
+            .size(style::TEXT_SECONDARY)
+            .color(style::TEXT_DIM),
+    );
+
+    container(
+        scrollable(body)
+            .height(Length::Fill)
+            .style(style::scrollable_style),
+    )
+    .width(Length::Fixed(style::INSPECTOR_WIDTH))
+    .height(Length::Fill)
+    .style(style::panel_style)
+    .into()
 }
 
 fn choice_pill(

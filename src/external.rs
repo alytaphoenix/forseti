@@ -186,6 +186,9 @@ impl ExternalRuntime {
                             }
                             Ok(())
                         })?;
+                        // An End addressed to chat answers the conversation that
+                        // sent the message, however the run was driven.
+                        self.store.post_run_replies(run_id, &runner)?;
                         return Ok(PumpResult::Finished(lifecycle));
                     }
                     return Ok(PumpResult::InProgress);
@@ -1027,6 +1030,7 @@ pub fn validate_external(workflow: &crate::model::Workflow) -> Result<(), String
         lease_owner: None,
         lease_until_ms: 0,
         parent: None,
+        conversation: None,
         created_at_ms: 0,
         updated_at_ms: 0,
     })

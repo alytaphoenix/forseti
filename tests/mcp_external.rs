@@ -5,8 +5,9 @@ use forseti::{
     dispatch::RunServices,
     external::ExternalRuntime,
     model::{
-        AgentDefinition, AgentMode, CommandTool, DefaultEffect, NodeKind, Point, PortId,
-        ReviewRequirements, RunId, Workflow, WorkflowPolicy, WorkflowToolDefinition,
+        AgentDefinition, AgentMode, CommandTool, DefaultEffect, EndDefinition, NodeKind, Point,
+        PortId, ReviewRequirements, RunId, StartDefinition, Workflow, WorkflowPolicy,
+        WorkflowToolDefinition,
     },
     run::Runner,
     sdk::ForsetiClient,
@@ -479,12 +480,20 @@ async fn approval_never_spawns_before_decision() {
 }
 
 #[tokio::test]
-async fn workflow_tool_listing_and_call_returns_agent_output() {
+async fn workflow_tool_listing_and_call_returns_end_output() {
     let dir = tempfile::tempdir().unwrap();
     let child_path = dir.path().join("child.forseti.json");
     let mut child = Workflow::default();
-    let input = child.add_node(NodeKind::AgentInput, Point::default(), None);
-    let output = child.add_node(NodeKind::AgentOutput, Point { x: 200.0, y: 0.0 }, None);
+    let input = child.add_node(
+        NodeKind::Start(StartDefinition::default()),
+        Point::default(),
+        None,
+    );
+    let output = child.add_node(
+        NodeKind::End(EndDefinition::default()),
+        Point { x: 200.0, y: 0.0 },
+        None,
+    );
     child
         .connect(input, PortId::Out, output, PortId::In)
         .unwrap();
@@ -551,8 +560,32 @@ async fn workflow_tool_listing_and_call_returns_agent_output() {
         .find(|tool| tool.name == "summarize")
         .expect("workflow tool listed");
     let schema = serde_json::to_value(&summarize.input_schema).expect("schema value");
-    assert_eq!(schema["required"], serde_json::json!(["input"]));
-    assert_eq!(schema["properties"]["input"]["type"], "string");
+    // Every typed Start input has an optional argument; no argument is required.
+    assert_eq!(schema["required"], serde_json::json!([]));
+    assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+    for argument in ["input", "file", "image"] {
+        assert_eq!(
+            schema["properties"][argument]["type"], "string",
+            "{argument} is a string argument: {schema}"
+        );
+    }
+    assert!(
+        schema["properties"]["data"].is_object(),
+        "the JSON input is advertised: {schema}"
+    );
+    assert_eq!(
+        schema["properties"]["data"].get("type"),
+        None,
+        "data accepts any JSON value: {schema}"
+    );
+    assert_eq!(
+        schema["properties"]
+            .as_object()
+            .expect("argument map")
+            .len(),
+        4,
+        "only input, file, image and data are advertised: {schema}"
+    );
 
     let response = client.current_tasks().await.unwrap();
     let body = response.structured_content.unwrap();

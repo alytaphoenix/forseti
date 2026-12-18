@@ -6,7 +6,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-pub const WORKFLOW_FORMAT_VERSION: u32 = 3;
+pub const WORKFLOW_FORMAT_VERSION: u32 = 4;
+
+/// Node footprint on the canvas, shared by the renderer and by geometric section
+/// membership so both agree on where a block sits.
+pub const NODE_WIDTH: f32 = 224.0;
+pub const NODE_HEIGHT: f32 = 128.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RunId(pub uuid::Uuid);
@@ -32,6 +37,9 @@ pub enum PortId {
     Approved,
     Rejected,
     Response,
+    File,
+    Image,
+    Data,
 }
 
 impl PortId {
@@ -421,17 +429,21 @@ impl From<CommandTool> for AgentTool {
     }
 }
 
-static WORKFLOW_TOOL_PARAMETERS: std::sync::LazyLock<serde_json::Value> =
-    std::sync::LazyLock::new(|| {
+static WORKFLOW_TOOL_PARAMETERS: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(
+    || {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "input": { "type": "string", "maxLength": 1048576 }
+                "input": { "type": "string", "maxLength": 1048576 },
+                "file": { "type": "string", "description": "absolute path to a file handed to the workflow's file input" },
+                "image": { "type": "string", "description": "absolute path to an image handed to the workflow's image input" },
+                "data": { "description": "structured JSON handed to the workflow's JSON input" }
             },
-            "required": ["input"],
+            "required": [],
             "additionalProperties": false
         })
-    });
+    },
+);
 
 impl AgentTool {
     pub fn name(&self) -> &str {
@@ -672,6 +684,179 @@ impl Default for JiraIssueDefinition {
     }
 }
 
+/// Who starts a workflow: an external chat agent through its Workflow Tool, or
+/// the human typing in the Forseti conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartSource {
+    #[default]
+    ExternalAgent,
+    Chat,
+}
+
+/// The value type a Start input carries. One input per kind; structured JSON
+/// travels as text so the existing JSON, Code and agent blocks work unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartInputKind {
+    Text,
+    File,
+    Image,
+    Json,
+}
+
+impl StartInputKind {
+    pub const ALL: [Self; 4] = [Self::Text, Self::File, Self::Image, Self::Json];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::File => "File",
+            Self::Image => "Image",
+            Self::Json => "JSON",
+        }
+    }
+
+    pub fn default_name(self) -> &'static str {
+        match self {
+            Self::Text => "input",
+            Self::File => "file",
+            Self::Image => "image",
+            Self::Json => "data",
+        }
+    }
+
+    pub fn port(self) -> PortId {
+        match self {
+            Self::Text => PortId::Out,
+            Self::File => PortId::File,
+            Self::Image => PortId::Image,
+            Self::Json => PortId::Data,
+        }
+    }
+
+    /// A `File` input hands the next block the absolute path as text, so its
+    /// port is typed `Text`; an `Image` input carries the decoded image.
+    pub fn data_type(self) -> DataType {
+        match self {
+            Self::Text | Self::Json | Self::File => DataType::Text,
+            Self::Image => DataType::Image,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartInput {
+    pub kind: StartInputKind,
+    pub name: String,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartDefinition {
+    #[serde(default)]
+    pub source: StartSource,
+    #[serde(default)]
+    pub inputs: Vec<StartInput>,
+}
+
+impl Default for StartDefinition {
+    fn default() -> Self {
+        Self {
+            source: StartSource::ExternalAgent,
+            inputs: vec![StartInput {
+                kind: StartInputKind::Text,
+                name: StartInputKind::Text.default_name().to_owned(),
+                required: true,
+            }],
+        }
+    }
+}
+
+/// The values handed to a run's Start part: tool arguments from an external
+/// agent, or a chat message with its attachments. File and image inputs cross the
+/// boundary as paths; the runner reads their bytes.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StartValues {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    #[serde(default)]
+    pub image: Option<PathBuf>,
+    #[serde(default)]
+    pub json: Option<serde_json::Value>,
+}
+
+impl StartValues {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none() && self.file.is_none() && self.image.is_none() && self.json.is_none()
+    }
+}
+
+/// Largest file or image a Start input reads into a run.
+pub const MAX_START_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndTarget {
+    #[default]
+    ExternalAgent,
+    Chat,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndDefinition {
+    #[serde(default)]
+    pub target: EndTarget,
+}
+
+/// A named region of the canvas. Membership is geometric: a block belongs to the
+/// section whose rectangle contains the block's centre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SectionId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Section {
+    pub id: SectionId,
+    pub name: String,
+    pub rect: Rect,
+}
+
+/// Derived state of a section, for the canvas frame, outline and Activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SectionStatus {
+    #[default]
+    Pending,
+    Running,
+    Complete,
+    Failed,
+    Skipped,
+}
+
+/// Scheduling unit for [`Workflow::section_aware_order`]: a named section or a
+/// single block that sits outside every section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OrderUnit {
+    Node(u64),
+    Section(u64),
+}
+
+fn contains_point(rect: Rect, point: Point) -> bool {
+    point.x >= rect.x
+        && point.x <= rect.x + rect.width
+        && point.y >= rect.y
+        && point.y <= rect.y + rect.height
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "settings")]
 pub enum NodeKind {
@@ -692,8 +877,8 @@ pub enum NodeKind {
     Agent(AgentDefinition),
     AgentGroup(AgentGroupDefinition),
     Tool(CommandTool),
-    AgentInput,
-    AgentOutput,
+    Start(StartDefinition),
+    End(EndDefinition),
     WorkflowTool(WorkflowToolDefinition),
     Logic {
         operation: LogicOperation,
@@ -742,8 +927,8 @@ impl NodeKind {
             "agent" => Self::Agent(AgentDefinition::default()),
             "agent-group" => Self::AgentGroup(AgentGroupDefinition::default()),
             "tool" => Self::Tool(CommandTool::default()),
-            "agent-input" => Self::AgentInput,
-            "agent-output" => Self::AgentOutput,
+            "start" => Self::Start(StartDefinition::default()),
+            "end" => Self::End(EndDefinition::default()),
             "workflow-tool" => Self::WorkflowTool(WorkflowToolDefinition::default()),
             "logic-and" => Self::Logic {
                 operation: LogicOperation::And,
@@ -808,7 +993,7 @@ impl NodeKind {
             | Self::Media { .. }
             | Self::Tool(_)
             | Self::WorkflowTool(_)
-            | Self::AgentInput
+            | Self::Start(_)
             | Self::Env { .. } => &[],
             Self::Agent(_) | Self::AgentGroup(_) => &AGENT_INPUTS,
             Self::CodeStage(_)
@@ -826,13 +1011,14 @@ impl NodeKind {
             Self::CodeOutput { .. } => &TEXT_INPUTS,
             Self::ImageOutput => &IMAGE_INPUTS,
             Self::MediaOutput => &FILE_INPUTS,
-            Self::AgentOutput => &TEXT_INPUTS,
+            Self::End(_) => &TEXT_INPUTS,
         }
     }
 
     pub fn outputs(&self) -> &'static [PortDef] {
         match self {
-            Self::Chat { .. } | Self::Scope { .. } | Self::AgentInput => &TEXT_OUTPUTS,
+            Self::Chat { .. } | Self::Scope { .. } => &TEXT_OUTPUTS,
+            Self::Start(_) => &START_OUTPUTS,
             Self::Image { .. } => &IMAGE_OUTPUTS,
             Self::Media { .. } => &FILE_OUTPUTS,
             Self::Agent(_) | Self::AgentGroup(_) => &TEXT_OUTPUTS,
@@ -853,7 +1039,7 @@ impl NodeKind {
             | Self::CodeOutput { .. }
             | Self::ImageOutput
             | Self::MediaOutput
-            | Self::AgentOutput => &[],
+            | Self::End(_) => &[],
         }
     }
 
@@ -902,8 +1088,8 @@ impl NodeKind {
             Self::AgentGroup(_) => "Agent Group",
             Self::Tool(_) => "Command Tool",
             Self::WorkflowTool(_) => "Workflow Tool",
-            Self::AgentInput => "In From Agent",
-            Self::AgentOutput => "Out To Agent",
+            Self::Start(_) => "Start",
+            Self::End(_) => "End",
             Self::Logic { operation } => match operation {
                 LogicOperation::And => "Logic And",
                 LogicOperation::Or => "Logic Or",
@@ -944,8 +1130,8 @@ impl NodeKind {
             Self::AgentGroup(_) => "Agent Group",
             Self::Tool(_) => "Tool",
             Self::WorkflowTool(_) => "Workflow",
-            Self::AgentInput => "Agent Input",
-            Self::AgentOutput => "Agent Output",
+            Self::Start(_) => "Start",
+            Self::End(_) => "End",
             Self::Logic { .. } => "Logic",
             Self::Conditional { .. } => "Conditional",
             Self::HumanGate { .. } => "Human Gate",
@@ -964,7 +1150,7 @@ impl NodeKind {
 
     pub fn template_category(&self) -> &'static str {
         match self {
-            Self::AgentInput
+            Self::Start(_)
             | Self::Chat { .. }
             | Self::Image { .. }
             | Self::Scope { .. }
@@ -986,7 +1172,7 @@ impl NodeKind {
             | Self::CodeOutput { .. }
             | Self::ImageOutput
             | Self::MediaOutput
-            | Self::AgentOutput => "Output",
+            | Self::End(_) => "Output",
         }
     }
 }
@@ -1040,6 +1226,29 @@ const TEXT_OUTPUTS: [PortDef; 1] = [PortDef {
     data_type: DataType::Text,
     label: "output",
 }];
+/// Start emits each declared input on its own port; undeclared kinds emit nothing.
+const START_OUTPUTS: [PortDef; 4] = [
+    PortDef {
+        id: PortId::Out,
+        data_type: DataType::Text,
+        label: "text",
+    },
+    PortDef {
+        id: PortId::File,
+        data_type: DataType::Text,
+        label: "file",
+    },
+    PortDef {
+        id: PortId::Image,
+        data_type: DataType::Image,
+        label: "image",
+    },
+    PortDef {
+        id: PortId::Data,
+        data_type: DataType::Text,
+        label: "data (json)",
+    },
+];
 const IMAGE_OUTPUTS: [PortDef; 1] = [PortDef {
     id: PortId::Out,
     data_type: DataType::Image,
@@ -1134,6 +1343,7 @@ pub struct Edge {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "NodeWire")]
 pub struct Node {
     pub id: NodeId,
     pub title: String,
@@ -1141,10 +1351,68 @@ pub struct Node {
     pub kind: NodeKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Wire form of [`Node`], so blocks saved by format v1–v3 keep loading.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct NodeWire {
+    id: NodeId,
+    title: String,
+    position: Point,
+    kind: NodeKindWire,
+}
+
+impl From<NodeWire> for Node {
+    fn from(wire: NodeWire) -> Self {
+        Self {
+            id: wire.id,
+            title: wire.title,
+            position: wire.position,
+            kind: wire.kind.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum NodeKindWire {
+    Legacy(LegacyBoundary),
+    Current(NodeKind),
+}
+
+impl From<NodeKindWire> for NodeKind {
+    fn from(wire: NodeKindWire) -> Self {
+        match wire {
+            NodeKindWire::Legacy(boundary) => match boundary {
+                LegacyBoundary::AgentInput => NodeKind::Start(StartDefinition::default()),
+                LegacyBoundary::AgentOutput => NodeKind::End(EndDefinition::default()),
+            },
+            NodeKindWire::Current(kind) => kind,
+        }
+    }
+}
+
+/// The pre-v4 boundary blocks: unit variants carrying no `settings`, which the
+/// current shape cannot express. They only ever exist on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+enum LegacyBoundary {
+    AgentInput,
+    AgentOutput,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct NodeBlueprint {
     pub kind: NodeKind,
+}
+
+/// A stored blueprint is the node kind itself, plus the pre-v4 boundary shapes.
+impl<'de> Deserialize<'de> for NodeBlueprint {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        NodeKindWire::deserialize(deserializer).map(|kind| Self { kind: kind.into() })
+    }
 }
 
 impl NodeBlueprint {
@@ -1175,6 +1443,10 @@ pub struct Workflow {
     pub viewport: Viewport,
     #[serde(default)]
     pub policy: WorkflowPolicy,
+    #[serde(default)]
+    pub sections: BTreeMap<SectionId, Section>,
+    #[serde(default)]
+    pub next_section_id: u64,
 }
 
 impl Default for Workflow {
@@ -1187,6 +1459,8 @@ impl Default for Workflow {
             next_node_id: 1,
             viewport: Viewport::default(),
             policy: WorkflowPolicy::default(),
+            sections: BTreeMap::new(),
+            next_section_id: 1,
         }
     }
 }
@@ -1243,6 +1517,180 @@ impl Workflow {
         }
         self.edges.retain(|edge| edge.from != id && edge.to != id);
         true
+    }
+
+    pub fn add_section(&mut self, name: &str, rect: Rect) -> SectionId {
+        let name = self.unique_section_name(name);
+        let id = SectionId(self.next_section_id);
+        self.next_section_id += 1;
+        self.sections.insert(id, Section { id, name, rect });
+        id
+    }
+
+    /// Deleting a section never deletes blocks; they simply become unsectioned.
+    pub fn remove_section(&mut self, id: SectionId) -> bool {
+        self.sections.remove(&id).is_some()
+    }
+
+    pub fn set_section_name(&mut self, id: SectionId, name: &str) {
+        if let Some(section) = self.sections.get_mut(&id) {
+            section.name = name.trim().to_owned();
+        }
+    }
+
+    pub fn set_section_rect(&mut self, id: SectionId, rect: Rect) {
+        if let Some(section) = self.sections.get_mut(&id) {
+            section.rect = rect;
+        }
+    }
+
+    /// Move a section together with the blocks inside it.
+    pub fn move_section(&mut self, id: SectionId, position: Point) {
+        let Some(section) = self.sections.get(&id) else {
+            return;
+        };
+        let delta_x = position.x - section.rect.x;
+        let delta_y = position.y - section.rect.y;
+        let members = self.section_members(id);
+        for member in members {
+            if let Some(node) = self.nodes.get_mut(&member) {
+                node.position.x += delta_x;
+                node.position.y += delta_y;
+            }
+        }
+        if let Some(section) = self.sections.get_mut(&id) {
+            section.rect.x = position.x;
+            section.rect.y = position.y;
+        }
+    }
+
+    pub fn unique_section_name(&self, base: &str) -> String {
+        let base = if base.trim().is_empty() {
+            "Section"
+        } else {
+            base.trim()
+        };
+        let existing: BTreeSet<String> = self
+            .sections
+            .values()
+            .map(|section| section.name.to_lowercase())
+            .collect();
+        if !existing.contains(&base.to_lowercase()) {
+            return base.to_owned();
+        }
+        (2_u64..)
+            .find_map(|suffix| {
+                let candidate = format!("{base} {suffix}");
+                (!existing.contains(&candidate.to_lowercase())).then_some(candidate)
+            })
+            .expect("u64 section name suffix exhausted")
+    }
+
+    /// Geometric membership: a block belongs to the section whose rectangle holds
+    /// the block's centre. Validation rejects blocks inside two rectangles, so the
+    /// first match in identifier order is unambiguous.
+    pub fn section_of(&self, id: NodeId) -> Option<SectionId> {
+        let node = self.nodes.get(&id)?;
+        let centre = Point {
+            x: node.position.x + NODE_WIDTH / 2.0,
+            y: node.position.y + NODE_HEIGHT / 2.0,
+        };
+        self.sections
+            .values()
+            .find(|section| contains_point(section.rect, centre))
+            .map(|section| section.id)
+    }
+
+    pub fn section_members(&self, id: SectionId) -> Vec<NodeId> {
+        if self.sections.contains_key(&id) {
+            self.nodes
+                .keys()
+                .copied()
+                .filter(|node| self.section_of(*node) == Some(id))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Sections with at least one edge into a member of `id`.
+    pub fn upstream_sections(&self, id: SectionId) -> BTreeSet<SectionId> {
+        let mut upstream = BTreeSet::new();
+        if !self.sections.contains_key(&id) {
+            return upstream;
+        }
+        for edge in &self.edges {
+            if self.section_of(edge.to) == Some(id)
+                && let Some(source) = self.section_of(edge.from)
+                && source != id
+            {
+                upstream.insert(source);
+            }
+        }
+        upstream
+    }
+
+    /// Node order that keeps every section's blocks contiguous, ordering sections
+    /// by their own dependency graph so a section never starts before the sections
+    /// feeding it have finished. Falls back to the plain node order when the
+    /// section graph itself is cyclic, which the acyclic node graph still runs.
+    pub fn section_aware_order(&self) -> Result<Vec<NodeId>, WorkflowError> {
+        let node_order = self.topological_order()?;
+        let unit_of = |id: NodeId| match self.section_of(id) {
+            Some(section) => OrderUnit::Section(section.0),
+            None => OrderUnit::Node(id.0),
+        };
+        let units: BTreeSet<OrderUnit> = self.nodes.keys().map(|id| unit_of(*id)).collect();
+        if units.is_empty() {
+            return Ok(node_order);
+        }
+        let mut indegree: BTreeMap<OrderUnit, usize> =
+            units.iter().copied().map(|unit| (unit, 0)).collect();
+        let mut outgoing: BTreeMap<OrderUnit, BTreeSet<OrderUnit>> = units
+            .iter()
+            .copied()
+            .map(|unit| (unit, BTreeSet::new()))
+            .collect();
+        for edge in &self.edges {
+            let from = unit_of(edge.from);
+            let to = unit_of(edge.to);
+            if from == to || !outgoing.get_mut(&from).expect("unit edges").insert(to) {
+                continue;
+            }
+            *indegree.get_mut(&to).expect("unit indegree") += 1;
+        }
+        let mut ready = std::collections::BinaryHeap::new();
+        for unit in &units {
+            if indegree[unit] == 0 {
+                ready.push(std::cmp::Reverse(*unit));
+            }
+        }
+        let mut order = Vec::with_capacity(node_order.len());
+        let mut done: BTreeSet<OrderUnit> = BTreeSet::new();
+        while let Some(std::cmp::Reverse(unit)) = ready.pop() {
+            if !done.insert(unit) {
+                continue;
+            }
+            match unit {
+                OrderUnit::Node(id) => order.push(NodeId(id)),
+                OrderUnit::Section(section) => order.extend(
+                    node_order
+                        .iter()
+                        .filter(|node| self.section_of(**node) == Some(SectionId(section))),
+                ),
+            }
+            for next in outgoing[&unit].iter().copied() {
+                let count = indegree.get_mut(&next).expect("unit indegree");
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(std::cmp::Reverse(next));
+                }
+            }
+        }
+        if order.len() != node_order.len() {
+            return Ok(node_order);
+        }
+        Ok(order)
     }
 
     pub fn connect(
@@ -1391,21 +1839,8 @@ impl Workflow {
                 )));
             }
         }
-        let boundary_inputs = self
-            .nodes
-            .values()
-            .filter(|node| matches!(node.kind, NodeKind::AgentInput))
-            .count();
-        let boundary_outputs = self
-            .nodes
-            .values()
-            .filter(|node| matches!(node.kind, NodeKind::AgentOutput))
-            .count();
-        if !matches!((boundary_inputs, boundary_outputs), (0, 0) | (1, 1)) {
-            return Err(WorkflowError::invalid(
-                "callable workflows require exactly one In From Agent and one Out To Agent",
-            ));
-        }
+        self.validate_boundaries()?;
+        self.validate_sections()?;
         self.validate_policy()?;
         if let Some(node) = self.nodes.values().find(
             |node| matches!(&node.kind, NodeKind::AgentGroup(group) if group.members.is_empty()),
@@ -1416,6 +1851,121 @@ impl Workflow {
             )));
         }
         self.topological_order()?;
+        Ok(())
+    }
+
+    /// The workflow parts: one Start and one End, or neither, always on the same
+    /// channel, with at most one Start input of each declared type.
+    fn validate_boundaries(&self) -> Result<(), WorkflowError> {
+        let starts = self
+            .nodes
+            .values()
+            .filter(|node| matches!(node.kind, NodeKind::Start(_)))
+            .collect::<Vec<_>>();
+        let ends = self
+            .nodes
+            .values()
+            .filter(|node| matches!(node.kind, NodeKind::End(_)))
+            .count();
+        if !matches!((starts.len(), ends), (0, 0) | (1, 1)) {
+            return Err(WorkflowError::invalid(
+                "workflows with a Start require exactly one Start and one End",
+            ));
+        }
+        let Some(start) = starts.first() else {
+            return Ok(());
+        };
+        let NodeKind::Start(definition) = &start.kind else {
+            unreachable!("filtered on Start");
+        };
+        let end = self
+            .nodes
+            .values()
+            .find_map(|node| match &node.kind {
+                NodeKind::End(definition) => Some(definition),
+                _ => None,
+            })
+            .expect("checked pair");
+        let start_external = definition.source == StartSource::ExternalAgent;
+        let end_external = end.target == EndTarget::ExternalAgent;
+        if start_external != end_external {
+            return Err(WorkflowError::invalid(
+                "Start and End must use the same channel (external agent or chat)",
+            ));
+        }
+        if definition.inputs.is_empty() {
+            return Err(WorkflowError::invalid(format!(
+                "{}: Start declares no inputs",
+                start.title
+            )));
+        }
+        let mut kinds = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for input in &definition.inputs {
+            if input.name.trim().is_empty() {
+                return Err(WorkflowError::invalid(format!(
+                    "{}: Start input names must not be empty",
+                    start.title
+                )));
+            }
+            if !kinds.insert(input.kind) {
+                return Err(WorkflowError::invalid(format!(
+                    "{}: Start declares more than one {} input",
+                    start.title,
+                    input.kind.label()
+                )));
+            }
+            if !names.insert(input.name.trim().to_lowercase()) {
+                return Err(WorkflowError::invalid("Start input names must be unique"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_sections(&self) -> Result<(), WorkflowError> {
+        let mut names = BTreeSet::new();
+        for section in self.sections.values() {
+            if section.name.trim().is_empty() {
+                return Err(WorkflowError::invalid(format!(
+                    "section {} requires a name",
+                    section.id.0
+                )));
+            }
+            if !names.insert(section.name.to_lowercase()) {
+                return Err(WorkflowError::invalid(format!(
+                    "section names must be unique: {}",
+                    section.name
+                )));
+            }
+            if section.rect.width <= 0.0
+                || section.rect.height <= 0.0
+                || !section.rect.width.is_finite()
+                || !section.rect.height.is_finite()
+            {
+                return Err(WorkflowError::invalid(format!(
+                    "{}: section width and height must be greater than zero",
+                    section.name
+                )));
+            }
+        }
+        for node in self.nodes.values() {
+            let centre = Point {
+                x: node.position.x + NODE_WIDTH / 2.0,
+                y: node.position.y + NODE_HEIGHT / 2.0,
+            };
+            if self
+                .sections
+                .values()
+                .filter(|section| contains_point(section.rect, centre))
+                .count()
+                > 1
+            {
+                return Err(WorkflowError::invalid(format!(
+                    "{} sits in more than one section; move it or resize the sections",
+                    node.title
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1628,26 +2178,318 @@ mod tests {
     }
 
     #[test]
-    fn agent_boundary_pair_and_ports() {
+    fn start_end_and_sections_validate() {
         let mut workflow = Workflow::default();
-        let input = workflow.add_node(NodeKind::AgentInput, Point::default(), None);
-        workflow.add_node(NodeKind::AgentOutput, Point { x: 320.0, y: 0.0 }, None);
-        workflow.validate().expect("boundary pair validates");
-
-        assert!(workflow.remove_node(input));
-        let error = workflow.validate().expect_err("single output is invalid");
-        assert!(
-            error.to_string().contains(
-                "callable workflows require exactly one In From Agent and one Out To Agent"
-            )
+        let start = workflow.add_node(
+            NodeKind::Start(StartDefinition::default()),
+            Point::default(),
+            None,
         );
-        workflow.add_node(NodeKind::AgentInput, Point::default(), None);
-        workflow.add_node(NodeKind::AgentInput, Point { x: 640.0, y: 0.0 }, None);
-        assert!(workflow.validate().is_err());
+        workflow.add_node(
+            NodeKind::End(EndDefinition::default()),
+            Point { x: 320.0, y: 0.0 },
+            None,
+        );
+        workflow.validate().expect("Start and End validate");
+        assert_eq!(
+            serde_json::to_value(&workflow.nodes[&start].kind).expect("serialize Start")["kind"],
+            "start",
+            "Start keeps its own kind tag"
+        );
+
+        assert!(workflow.remove_node(start));
+        let error = workflow
+            .validate()
+            .expect_err("a lone End is not a workflow shape");
+        assert_eq!(
+            error.to_string(),
+            "workflows with a Start require exactly one Start and one End"
+        );
+
+        let start = workflow.add_node(
+            NodeKind::Start(StartDefinition {
+                source: StartSource::Chat,
+                ..StartDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        assert_eq!(
+            workflow.validate().expect_err("mixed channels").to_string(),
+            "Start and End must use the same channel (external agent or chat)"
+        );
+        for node in workflow.nodes.values_mut() {
+            if let NodeKind::End(definition) = &mut node.kind {
+                definition.target = EndTarget::Chat;
+            }
+        }
+        workflow.validate().expect("chat Start with chat End");
+
+        {
+            let NodeKind::Start(definition) =
+                &mut workflow.nodes.get_mut(&start).expect("start").kind
+            else {
+                unreachable!()
+            };
+            definition.inputs.push(StartInput {
+                kind: StartInputKind::Text,
+                name: "another".to_owned(),
+                required: false,
+            });
+        }
+        assert_eq!(
+            workflow
+                .validate()
+                .expect_err("one input per kind")
+                .to_string(),
+            "Start: Start declares more than one Text input"
+        );
+        {
+            let NodeKind::Start(definition) =
+                &mut workflow.nodes.get_mut(&start).expect("start").kind
+            else {
+                unreachable!()
+            };
+            definition.inputs.truncate(1);
+            definition.inputs.push(StartInput {
+                kind: StartInputKind::Json,
+                name: String::new(),
+                required: false,
+            });
+        }
+        assert!(
+            workflow
+                .validate()
+                .expect_err("empty input name")
+                .to_string()
+                .contains("Start input names must not be empty")
+        );
+        {
+            let NodeKind::Start(definition) =
+                &mut workflow.nodes.get_mut(&start).expect("start").kind
+            else {
+                unreachable!()
+            };
+            definition.inputs[1].name = "INPUT".to_owned();
+        }
+        assert_eq!(
+            workflow
+                .validate()
+                .expect_err("duplicate names")
+                .to_string(),
+            "Start input names must be unique"
+        );
+        {
+            let NodeKind::Start(definition) =
+                &mut workflow.nodes.get_mut(&start).expect("start").kind
+            else {
+                unreachable!()
+            };
+            definition.inputs.truncate(1);
+        }
+
+        workflow.validate().expect("no sections validates");
+        let first = workflow.add_section(
+            "Prepare",
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        workflow.validate().expect("one section validates");
+        let second = workflow.add_section(
+            "prepare",
+            Rect {
+                x: 900.0,
+                y: 900.0,
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        assert_ne!(first, second);
+        workflow.validate().expect("created names are deduplicated");
+        workflow.set_section_name(second, "prepare");
+        assert_eq!(
+            workflow
+                .validate()
+                .expect_err("duplicate section names")
+                .to_string(),
+            "section names must be unique: prepare"
+        );
+        workflow.set_section_name(second, "Publish");
+        workflow.set_section_rect(
+            first,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 300.0,
+            },
+        );
+        assert!(
+            workflow
+                .validate()
+                .expect_err("empty rect")
+                .to_string()
+                .contains("section width and height must be greater than zero")
+        );
     }
 
     #[test]
-    fn agent_boundary_and_workflow_tool_ports_reach_only_compatible_endpoints() {
+    fn section_membership_is_geometric_and_unambiguous() {
+        let mut workflow = Workflow::default();
+        let inside = workflow.add_node(
+            NodeKind::Chat {
+                text: "inside".into(),
+            },
+            Point { x: 40.0, y: 40.0 },
+            Some("Inside"),
+        );
+        let outside = workflow.add_node(
+            NodeKind::Chat {
+                text: "outside".into(),
+            },
+            Point { x: 300.0, y: 40.0 },
+            Some("Outside"),
+        );
+        let edge_case = workflow.add_node(
+            NodeKind::Chat {
+                text: "edge".into(),
+            },
+            Point { x: 100.0, y: 40.0 },
+            Some("Edge"),
+        );
+        let section = workflow.add_section(
+            "Draft",
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 300.0,
+                height: 200.0,
+            },
+        );
+        assert_eq!(workflow.section_of(inside), Some(section));
+        // Membership uses the block centre, so a block whose body overlaps the
+        // frame but whose centre is outside does not belong to it.
+        assert_eq!(workflow.section_of(outside), None);
+        assert_eq!(workflow.section_of(edge_case), Some(section));
+        assert_eq!(workflow.section_members(section), vec![inside, edge_case]);
+        assert_eq!(workflow.section_of(NodeId(999)), None);
+
+        let downstream = workflow.add_section(
+            "Review",
+            Rect {
+                x: 600.0,
+                y: 0.0,
+                width: 300.0,
+                height: 200.0,
+            },
+        );
+        let reviewer = workflow.add_node(
+            NodeKind::TextOutput,
+            Point { x: 640.0, y: 40.0 },
+            Some("Reviewer"),
+        );
+        workflow
+            .connect(inside, PortId::Out, reviewer, PortId::In)
+            .expect("connect sections");
+        assert_eq!(
+            workflow.upstream_sections(downstream),
+            BTreeSet::from([section])
+        );
+        assert!(workflow.upstream_sections(section).is_empty());
+        let order = workflow.section_aware_order().expect("order");
+        let position = |id: NodeId| order.iter().position(|node| *node == id).expect("ordered");
+        assert!(
+            position(edge_case) < position(reviewer),
+            "every block of an upstream section runs before the section it feeds"
+        );
+
+        // A block inside two frames is ambiguous.
+        let overlap = workflow.add_section(
+            "Overlap",
+            Rect {
+                x: 160.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        let error = workflow.validate().expect_err("ambiguous membership");
+        assert!(
+            error
+                .to_string()
+                .contains("Edge sits in more than one section; move it or resize the sections")
+        );
+        workflow.remove_section(overlap);
+        workflow.validate().expect("unambiguous again");
+
+        // Deleting a section keeps its blocks.
+        assert!(workflow.remove_section(section));
+        assert!(workflow.nodes.contains_key(&inside));
+        assert_eq!(workflow.section_of(inside), None);
+        assert!(workflow.validate().is_ok());
+    }
+
+    #[test]
+    fn legacy_agent_boundary_kinds_decode_as_start_and_end() {
+        for (legacy, expected) in [
+            (
+                serde_json::json!({ "kind": "agent_input" }),
+                NodeKind::Start(StartDefinition::default()),
+            ),
+            (
+                serde_json::json!({ "kind": "agent_output" }),
+                NodeKind::End(EndDefinition::default()),
+            ),
+        ] {
+            let node: Node = serde_json::from_value(serde_json::json!({
+                "id": 7,
+                "title": "Boundary",
+                "position": { "x": 1.0, "y": 2.0 },
+                "kind": legacy,
+            }))
+            .expect("legacy boundary node");
+            assert_eq!(node.kind, expected);
+            let blueprint: NodeBlueprint =
+                serde_json::from_value(legacy).expect("legacy blueprint");
+            assert_eq!(blueprint.kind, expected);
+        }
+    }
+
+    #[test]
+    fn start_and_end_ports_are_typed() {
+        let start = NodeKind::Start(StartDefinition::default());
+        assert!(start.inputs().is_empty());
+        assert_eq!(
+            start
+                .outputs()
+                .iter()
+                .map(|port| (port.id, port.data_type))
+                .collect::<Vec<_>>(),
+            vec![
+                (PortId::Out, DataType::Text),
+                (PortId::File, DataType::Text),
+                (PortId::Image, DataType::Image),
+                (PortId::Data, DataType::Text),
+            ]
+        );
+        assert_eq!(StartInputKind::Json.port(), PortId::Data);
+        assert_eq!(StartInputKind::File.data_type(), DataType::Text);
+        assert_eq!(StartInputKind::Image.data_type(), DataType::Image);
+        let end = NodeKind::End(EndDefinition::default());
+        assert_eq!(end.inputs().len(), 1);
+        assert!(end.outputs().is_empty());
+        assert_eq!(start.default_title(), "Start");
+        assert_eq!(end.kind_label(), "End");
+        assert_eq!(start.template_category(), "Input");
+        assert_eq!(end.template_category(), "Output");
+    }
+
+    #[test]
+    fn start_end_and_workflow_tool_ports_reach_only_compatible_endpoints() {
         let mut workflow = Workflow::default();
         let tool = workflow.add_node(
             NodeKind::WorkflowTool(WorkflowToolDefinition {
@@ -1663,10 +2505,16 @@ mod tests {
             Point { x: 160.0, y: 0.0 },
             None,
         );
-        let boundary_input =
-            workflow.add_node(NodeKind::AgentInput, Point { x: 320.0, y: 0.0 }, None);
-        let boundary_output =
-            workflow.add_node(NodeKind::AgentOutput, Point { x: 480.0, y: 0.0 }, None);
+        let boundary_input = workflow.add_node(
+            NodeKind::Start(StartDefinition::default()),
+            Point { x: 320.0, y: 0.0 },
+            None,
+        );
+        let boundary_output = workflow.add_node(
+            NodeKind::End(EndDefinition::default()),
+            Point { x: 480.0, y: 0.0 },
+            None,
+        );
         let text_output = output(&mut workflow);
 
         workflow
@@ -1691,7 +2539,7 @@ mod tests {
         );
         workflow
             .connect(chat, PortId::Out, boundary_output, PortId::In)
-            .expect("text into agent output");
+            .expect("text into End");
         assert!(
             workflow
                 .connect(boundary_output, PortId::Out, text_output, PortId::In)

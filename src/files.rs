@@ -42,6 +42,14 @@ pub fn load_workflow(path: &Path) -> Result<Workflow, FileError> {
             workflow.validate()?;
             Ok(workflow)
         }
+        // v3 boundary blocks (In From Agent / Out To Agent) decode into the Start
+        // and End parts that replaced them; v3 had no sections to backfill.
+        3 => {
+            raw["format_version"] = serde_json::json!(crate::model::WORKFLOW_FORMAT_VERSION);
+            let workflow: Workflow = serde_json::from_value(raw)?;
+            workflow.validate()?;
+            Ok(workflow)
+        }
         crate::model::WORKFLOW_FORMAT_VERSION => {
             let workflow: Workflow = serde_json::from_value(raw)?;
             workflow.validate()?;
@@ -404,7 +412,7 @@ mod tests {
         let path = root.path().join("bad.forseti.json");
         fs::write(&path, "{").expect("write");
         assert!(load_workflow(&path).is_err());
-        fs::write(&path, serde_json::to_vec(&serde_json::json!({"format_version":4,"name":"bad","nodes":{},"edges":[],"next_node_id":1,"viewport":{"x":0,"y":0,"zoom":1}})).expect("json")).expect("write");
+        fs::write(&path, serde_json::to_vec(&serde_json::json!({"format_version":5,"name":"bad","nodes":{},"edges":[],"next_node_id":1,"viewport":{"x":0,"y":0,"zoom":1}})).expect("json")).expect("write");
         assert!(
             load_workflow(&path)
                 .unwrap_err()
@@ -414,12 +422,16 @@ mod tests {
     }
 
     #[test]
-    fn agent_boundary_round_trip_and_v2_migration() {
+    fn start_end_round_trip_and_legacy_migrations() {
         let root = TempDir::new().expect("tempdir");
         let path = root.path().join("callable.forseti.json");
         let mut workflow = Workflow::default();
         workflow.name = "callable".into();
-        let input = workflow.add_node(NodeKind::AgentInput, Point { x: 0.0, y: 0.0 }, None);
+        let input = workflow.add_node(
+            NodeKind::Start(crate::model::StartDefinition::default()),
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
         let tool = workflow.add_node(
             NodeKind::WorkflowTool(WorkflowToolDefinition {
                 name: "nested".into(),
@@ -434,7 +446,11 @@ mod tests {
             Point { x: 320.0, y: 0.0 },
             None,
         );
-        let output = workflow.add_node(NodeKind::AgentOutput, Point { x: 480.0, y: 0.0 }, None);
+        let output = workflow.add_node(
+            NodeKind::End(crate::model::EndDefinition::default()),
+            Point { x: 480.0, y: 0.0 },
+            None,
+        );
         workflow
             .connect(tool, PortId::Tools, agent, PortId::Tools)
             .expect("connect tool");
@@ -443,19 +459,45 @@ mod tests {
             .expect("connect boundary");
         save_workflow(&path, &workflow).expect("save");
         let saved = fs::read_to_string(&path).expect("read");
-        assert!(saved.contains("\"agent_input\""));
-        assert!(saved.contains("\"agent_output\""));
+        assert!(saved.contains("\"kind\": \"start\""));
+        assert!(saved.contains("\"kind\": \"end\""));
         assert!(saved.contains("\"workflow_tool\""));
         assert_eq!(load_workflow(&path).expect("load"), workflow);
 
         let mut legacy: serde_json::Value = serde_json::from_str(&saved).expect("value");
         legacy["format_version"] = serde_json::json!(2);
         fs::write(&path, serde_json::to_vec_pretty(&legacy).expect("legacy")).expect("write");
-        let migrated = load_workflow(&path).expect("migrate");
+        let migrated = load_workflow(&path).expect("migrate v2");
         assert_eq!(
             migrated.format_version,
             crate::model::WORKFLOW_FORMAT_VERSION
         );
         assert_eq!(migrated, workflow);
+
+        // A v3 file names the boundary blocks Start and End replaced, and gives
+        // them no settings at all.
+        let mut legacy: serde_json::Value = serde_json::from_str(&saved).expect("value");
+        legacy["format_version"] = serde_json::json!(3);
+        for node in legacy["nodes"].as_object_mut().expect("nodes").values_mut() {
+            let Some(object) = node.as_object_mut() else {
+                continue;
+            };
+            match object.get("kind").and_then(serde_json::Value::as_str) {
+                Some("start") => object["kind"] = serde_json::json!("agent_input"),
+                Some("end") => object["kind"] = serde_json::json!("agent_output"),
+                _ => continue,
+            }
+            object.remove("settings");
+        }
+        fs::write(&path, serde_json::to_vec_pretty(&legacy).expect("v3")).expect("write");
+        let migrated = load_workflow(&path).expect("migrate v3");
+        assert_eq!(
+            migrated.format_version,
+            crate::model::WORKFLOW_FORMAT_VERSION
+        );
+        assert_eq!(
+            migrated, workflow,
+            "legacy boundary blocks load as the Start and End parts they became"
+        );
     }
 }
