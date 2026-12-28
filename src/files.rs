@@ -1,7 +1,7 @@
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use crate::model::{Workflow, WorkflowError};
@@ -19,12 +19,17 @@ pub enum FileError {
 pub fn load_workflow(path: &Path) -> Result<Workflow, FileError> {
     let bytes = fs::read(path)?;
     let mut raw: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let version = raw
+    let raw_version = raw
         .get("format_version")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| {
             FileError::Workflow(WorkflowError::Invalid("missing format_version".into()))
-        })? as u32;
+        })?;
+    let version = u32::try_from(raw_version).map_err(|_| {
+        FileError::Workflow(WorkflowError::Invalid(format!(
+            "unsupported workflow format version {raw_version}"
+        )))
+    })?;
     match version {
         1 => {
             raw["format_version"] = serde_json::json!(crate::model::WORKFLOW_FORMAT_VERSION);
@@ -79,6 +84,19 @@ pub fn save_workflow(path: &Path, workflow: &Workflow) -> Result<(), FileError> 
     Ok(())
 }
 
+struct TemporaryFileGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for TemporaryFileGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     let directory = path
         .parent()
@@ -90,12 +108,32 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Err
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "forseti".to_owned());
     let temporary = directory.join(format!(".{stem}.{}.tmp", unique_temp_suffix()));
-    let mut file = File::create(&temporary)?;
+    let mut guard = TemporaryFileGuard {
+        path: temporary.clone(),
+        keep: false,
+    };
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    if let Ok(metadata) = fs::metadata(path)
+        && metadata.is_file()
+    {
+        fs::set_permissions(&temporary, metadata.permissions())?;
+    }
     file.write_all(bytes)?;
     file.flush()?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&temporary, path)
+    fs::rename(&temporary, path)?;
+    guard.keep = true;
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
 fn unique_temp_suffix() -> String {
@@ -315,6 +353,53 @@ mod tests {
             Point::default(),
             None,
         );
+        let decision = workflow.add_node(
+            NodeKind::Decision(crate::model::DecisionDefinition::default()),
+            Point {
+                x: 200.0,
+                y: -100.0,
+            },
+            None,
+        );
+        let webhook = workflow.add_node(
+            NodeKind::WebhookTrigger(crate::model::WebhookTriggerDefinition {
+                path: "/hooks/round-trip".into(),
+                token_env: "ROUND_TRIP_WEBHOOK_TOKEN".into(),
+            }),
+            Point { x: -200.0, y: 0.0 },
+            None,
+        );
+        let container = workflow.add_node(
+            NodeKind::Container(crate::model::ContainerDefinition {
+                image: "alpine:3.20".into(),
+                command: "cat".into(),
+                workspace: PathBuf::from("/tmp"),
+                timeout_secs: 30,
+                ..crate::model::ContainerDefinition::default()
+            }),
+            Point { x: 200.0, y: 200.0 },
+            None,
+        );
+        let rest_output = workflow.add_node(
+            NodeKind::RestOutput(crate::model::HttpRequestDefinition {
+                url: "https://example.test/rest".into(),
+                method: crate::model::HttpMethod::Post,
+                headers: Vec::new(),
+                body: "payload".into(),
+                timeout_secs: 30,
+            }),
+            Point { x: 400.0, y: 200.0 },
+            None,
+        );
+        workflow
+            .connect(webhook, PortId::Out, decision, PortId::In)
+            .expect("webhook to decision");
+        workflow
+            .connect(decision, PortId::Branch(0), container, PortId::In)
+            .expect("decision branch");
+        workflow
+            .connect(decision, PortId::Response, rest_output, PortId::In)
+            .expect("decision response");
         let text_output = workflow.add_node(NodeKind::TextOutput, Point::default(), None);
         let code_output = workflow.add_node(
             NodeKind::CodeOutput {
@@ -399,6 +484,10 @@ mod tests {
             "env",
             "github_pr",
             "jira_issue",
+            "decision",
+            "webhook_trigger",
+            "container",
+            "rest_output",
         ] {
             assert!(saved.contains(&format!("\"kind\": \"{kind}\"")), "{kind}");
         }
@@ -498,6 +587,105 @@ mod tests {
         assert_eq!(
             migrated, workflow,
             "legacy boundary blocks load as the Start and End parts they became"
+        );
+    }
+
+    #[test]
+    fn v4_without_notifications_defaults_off_and_roundtrips_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("notify.forseti.json");
+        let workflow = Workflow::default();
+        let mut json = serde_json::to_value(&workflow).expect("to value");
+        json.as_object_mut().unwrap().remove("notifications");
+        std::fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).expect("write fixture");
+        let loaded = load_workflow(&path).expect("load v4 without notifications");
+        assert!(!loaded.notifications.system);
+        assert_eq!(loaded.notifications.webhook_url, None);
+        assert_eq!(loaded.notifications.webhook_token_env, None);
+
+        let mut enabled = loaded;
+        enabled.notifications = crate::model::NotificationSettings {
+            system: true,
+            webhook_url: Some("https://notify.example.test/hook".into()),
+            webhook_token_env: Some("FORSETI_WEBHOOK_TOKEN".into()),
+        };
+        save_workflow(&path, &enabled).expect("save enabled");
+        let reloaded = load_workflow(&path).expect("reload enabled");
+        assert_eq!(reloaded.notifications, enabled.notifications);
+    }
+
+    #[test]
+    fn invalid_notification_settings_fail_validation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("invalid-notify.forseti.json");
+        let mut bad_url = Workflow::default();
+        bad_url.notifications.webhook_url = Some("not-a-url".into());
+        assert!(save_workflow(&path, &bad_url).is_err());
+        bad_url.notifications.webhook_url = Some("ftp://example.test/hook".into());
+        assert!(save_workflow(&path, &bad_url).is_err());
+        let mut bad_token = Workflow::default();
+        bad_token.notifications.webhook_token_env = Some("   ".into());
+        assert!(save_workflow(&path, &bad_token).is_err());
+    }
+
+    #[test]
+    fn oversized_format_version_is_rejected_without_truncation() {
+        let root = TempDir::new().expect("tempdir");
+        let path = root.path().join("version.forseti.json");
+        let value = serde_json::json!({
+            "format_version": u32::MAX as u64 + 1,
+            "name": "overflow",
+            "nodes": {},
+            "edges": [],
+            "next_node_id": 1,
+            "viewport": { "x": 0, "y": 0, "zoom": 1 }
+        });
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let error = load_workflow(&path).expect_err("oversized version rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported workflow format version")
+        );
+    }
+
+    #[test]
+    fn failed_atomic_write_removes_temporary_files() {
+        let root = TempDir::new().expect("tempdir");
+        let path = root.path().join("occupied.forseti.json");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"untouched").unwrap();
+
+        assert!(write_atomic(&path, b"replacement").is_err());
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"untouched");
+        let temporary_leftovers = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(temporary_leftovers, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_existing_and_restricts_new_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().expect("tempdir");
+        let existing = root.path().join("existing.forseti.json");
+        fs::write(&existing, b"old").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic(&existing, b"new").unwrap();
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let fresh = root.path().join("fresh.forseti.json");
+        write_atomic(&fresh, b"fresh").unwrap();
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 }

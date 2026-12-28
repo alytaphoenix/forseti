@@ -2,14 +2,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
     dispatch::RunServices,
     model::{
-        AgentMode, GroupFlow, GroupId, NodeId, ReviewMode, ReviewRequirements, RunId, StartPolicy,
-        TaskId,
+        AgentMember, AgentMode, GroupFlow, GroupId, NodeId, NodeKind, ReviewMode,
+        ReviewRequirements, RunId, StartPolicy, TaskId,
     },
     run::{PendingAgentGroup, RunStatus, RunStep, Runner},
     store::{CallStatus, RunLifecycle, RunRecord, Store, StoreError},
@@ -81,11 +81,11 @@ impl ExternalRuntime {
         let _pump_guard = self.pump_lock.lock().await;
         let Some(lease) = self.acquire_lease(run_id)? else {
             let run = self.store.load_run(run_id)?;
-            return Ok(if run.lifecycle == RunLifecycle::Active {
-                PumpResult::InProgress
-            } else {
-                PumpResult::Finished(run.lifecycle)
-            });
+            if run.lifecycle != RunLifecycle::Active {
+                self.post_terminal_replies(&run)?;
+                return Ok(PumpResult::Finished(run.lifecycle));
+            }
+            return Ok(PumpResult::InProgress);
         };
         let result = self.pump_locked(run_id).await;
         drop(lease);
@@ -94,10 +94,13 @@ impl ExternalRuntime {
 
     async fn pump_locked(&self, run_id: RunId) -> Result<PumpResult, ExternalError> {
         for _ in 0..256 {
-            let run = self.store.load_run(run_id)?;
+            let mut run = self.store.load_run(run_id)?;
             match run.lifecycle {
                 RunLifecycle::Active => {}
-                other => return Ok(PumpResult::Finished(other)),
+                other => {
+                    self.post_terminal_replies(&run)?;
+                    return Ok(PumpResult::Finished(other));
+                }
             }
             let Some(mut runner) = run.external_runner.clone() else {
                 return Err(ExternalError::Invalid("run has no external runner".into()));
@@ -107,7 +110,7 @@ impl ExternalRuntime {
                 continue;
             }
             if let Some(pending) = runner.pending_agents().cloned() {
-                self.sync_group(&run, &pending)?;
+                run = self.sync_group(&run, &pending)?;
                 if self.advance_groups(run_id)? {
                     continue;
                 }
@@ -141,9 +144,44 @@ impl ExternalRuntime {
                 RunStep::Execute(execution) => {
                     self.save_runner(&run, runner)?;
                     let id = execution.node_id;
-                    let result = execution.execute().await;
+                    let mut execution = Box::pin(execution.execute());
+                    let mut last_renewal = Instant::now();
+                    let result = loop {
+                        tokio::select! {
+                            result = &mut execution => break result,
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                                let current = self.store.load_run(run_id)?;
+                                if current.lifecycle != RunLifecycle::Active {
+                                    self.post_terminal_replies(&current)?;
+                                    return Ok(PumpResult::Finished(current.lifecycle));
+                                }
+                                if current.lease_owner != Some(self.owner_id) || current.lease_until_ms <= now_ms() {
+                                    return Err(ExternalError::Conflict);
+                                }
+                                if last_renewal.elapsed() >= Duration::from_secs(10) {
+                                    self.renew_lease(run_id)?;
+                                    last_renewal = Instant::now();
+                                }
+                            }
+                        }
+                    };
                     let current = self.store.load_run(run_id)?;
-                    self.store.update_run(run_id, current.revision, |run| {
+                    if current.lifecycle != RunLifecycle::Active {
+                        self.post_terminal_replies(&current)?;
+                        return Ok(PumpResult::Finished(current.lifecycle));
+                    }
+                    if current.lease_owner != Some(self.owner_id)
+                        || current.lease_until_ms <= now_ms()
+                    {
+                        return Err(ExternalError::Conflict);
+                    }
+                    match self.store.update_run(run_id, current.revision, |run| {
+                        if run.lifecycle != RunLifecycle::Active
+                            || run.lease_owner != Some(self.owner_id)
+                            || run.lease_until_ms <= now_ms()
+                        {
+                            return Err(StoreError::Conflict);
+                        }
                         let runner = run
                             .external_runner
                             .as_mut()
@@ -152,7 +190,11 @@ impl ExternalRuntime {
                             return Err(StoreError::Conflict);
                         }
                         Ok(())
-                    })?;
+                    }) {
+                        Ok(_) => {}
+                        Err(StoreError::Conflict) => return Err(ExternalError::Conflict),
+                        Err(error) => return Err(error.into()),
+                    }
                 }
                 RunStep::WaitForHuman(pending) => {
                     self.save_runner(&run, runner)?;
@@ -160,7 +202,7 @@ impl ExternalRuntime {
                     return Ok(PumpResult::WaitingForHuman);
                 }
                 RunStep::WaitForAgents(pending) => {
-                    self.sync_group(&run, &pending)?;
+                    run = self.sync_group(&run, &pending)?;
                     self.save_runner(&run, runner)?;
                 }
                 RunStep::Finished(status) => {
@@ -179,16 +221,21 @@ impl ExternalRuntime {
                         _ => RunLifecycle::Active,
                     };
                     if lifecycle != RunLifecycle::Active {
-                        self.store.update_run(run_id, run.revision, |run| {
-                            run.lifecycle = lifecycle;
-                            if let Some(runner) = run.external_runner.as_mut() {
-                                *runner = runner.clone();
+                        let terminal = match self.store.update_run(run_id, run.revision, |run| {
+                            if run.lifecycle != RunLifecycle::Active
+                                || run.lease_owner != Some(self.owner_id)
+                                || run.lease_until_ms <= now_ms()
+                            {
+                                return Err(StoreError::Conflict);
                             }
+                            run.lifecycle = lifecycle;
                             Ok(())
-                        })?;
-                        // An End addressed to chat answers the conversation that
-                        // sent the message, however the run was driven.
-                        self.store.post_run_replies(run_id, &runner)?;
+                        }) {
+                            Ok(run) => run,
+                            Err(StoreError::Conflict) => return Err(ExternalError::Conflict),
+                            Err(error) => return Err(error.into()),
+                        };
+                        self.post_terminal_replies(&terminal)?;
                         return Ok(PumpResult::Finished(lifecycle));
                     }
                     return Ok(PumpResult::InProgress);
@@ -396,6 +443,34 @@ impl ExternalRuntime {
         let parent = parent_task_id
             .map(|id| self.store.load_task(id))
             .transpose()?;
+        if let Some(coordinator_id) = run.workflow.orchestrator_id() {
+            let coordinator_agent_id = match &run.workflow.nodes[&coordinator_id].kind {
+                NodeKind::Agent(agent) => &agent.agent_id,
+                _ => unreachable!("orchestrator node is an Agent"),
+            };
+            let Some(parent) = &parent else {
+                return Err(ExternalError::Invalid(
+                    "only the orchestrator may delegate".into(),
+                ));
+            };
+            if parent.run_id != run_id
+                || parent.stage != TaskStage::Active
+                || parent.agent_id.as_str() != coordinator_agent_id.as_str()
+            {
+                return Err(ExternalError::Invalid(
+                    "only the orchestrator may delegate".into(),
+                ));
+            }
+            if spec
+                .agent_ids
+                .iter()
+                .any(|agent_id| agent_id == coordinator_agent_id)
+            {
+                return Err(ExternalError::Invalid(
+                    "orchestrator cannot be a delegation worker".into(),
+                ));
+            }
+        }
         if let Some(parent) = &parent {
             if parent.run_id != run_id || parent.stage != TaskStage::Active {
                 return Err(ExternalError::Invalid("parent task is not active".into()));
@@ -406,10 +481,6 @@ impl ExternalRuntime {
             return Err(ExternalError::Invalid(
                 "delegation depth limit reached".into(),
             ));
-        }
-        let existing = self.store.list_tasks(run_id)?.len() as u32;
-        if existing + spec.agent_ids.len() as u32 > run.workflow.policy.max_tasks_per_run {
-            return Err(ExternalError::Invalid("task budget reached".into()));
         }
         let reviews = parent
             .as_ref()
@@ -452,9 +523,26 @@ impl ExternalRuntime {
             group.member_task_ids.push(task.id);
             tasks.push(task);
         }
-        self.store.insert_group(&group)?;
-        for task in &tasks {
-            self.store.insert_task(task)?;
+        let mut inserted = false;
+        for _ in 0..16 {
+            let current = self.store.load_run(run_id)?;
+            match self.store.insert_group_with_tasks(
+                run_id,
+                current.revision,
+                Some(current.workflow.policy.max_tasks_per_run),
+                &group,
+                &tasks,
+            ) {
+                Ok(_) => {
+                    inserted = true;
+                    break;
+                }
+                Err(StoreError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !inserted {
+            return Err(ExternalError::Conflict);
         }
         self.store.record_event(
             run_id,
@@ -555,6 +643,19 @@ impl ExternalRuntime {
     }
 
     pub fn recover(&self, run_id: RunId) -> Result<(), ExternalError> {
+        let run = self.store.load_run(run_id)?;
+        if run.lifecycle != RunLifecycle::Active {
+            self.post_terminal_replies(&run)?;
+            if run.lifecycle == RunLifecycle::Cancelled {
+                match cancel_tree(&self.store, run_id) {
+                    Ok(()) => {}
+                    Err(ExternalError::Conflict)
+                    | Err(ExternalError::Store(StoreError::Conflict)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(());
+        }
         let now = now_ms();
         for call in self.store.list_calls(run_id)? {
             if call.status == CallStatus::Running
@@ -596,6 +697,42 @@ impl ExternalRuntime {
         Ok(())
     }
 
+    fn post_terminal_replies(&self, run: &RunRecord) -> Result<(), ExternalError> {
+        if run.lifecycle != RunLifecycle::Active
+            && let Some(runner) = run.external_runner.clone()
+        {
+            self.store.post_run_replies(run.id, &runner)?;
+        }
+        Ok(())
+    }
+
+    fn renew_lease(&self, run_id: RunId) -> Result<(), ExternalError> {
+        for _ in 0..4 {
+            let run = self.store.load_run(run_id)?;
+            if run.lifecycle != RunLifecycle::Active
+                || run.lease_owner != Some(self.owner_id)
+                || run.lease_until_ms <= now_ms()
+            {
+                return Err(ExternalError::Conflict);
+            }
+            match self.store.update_run(run_id, run.revision, |run| {
+                if run.lifecycle != RunLifecycle::Active
+                    || run.lease_owner != Some(self.owner_id)
+                    || run.lease_until_ms <= now_ms()
+                {
+                    return Err(StoreError::Conflict);
+                }
+                run.lease_until_ms = now_ms().saturating_add(60_000);
+                Ok(())
+            }) {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(ExternalError::Conflict)
+    }
+
     fn save_runner(&self, run: &RunRecord, runner: Runner) -> Result<RunRecord, ExternalError> {
         Ok(self.store.update_run(run.id, run.revision, |record| {
             record.external_runner = Some(runner);
@@ -607,10 +744,8 @@ impl ExternalRuntime {
         &self,
         run: &RunRecord,
         pending: &PendingAgentGroup,
-    ) -> Result<(), ExternalError> {
-        if self.store.load_group(pending.group_id).is_ok() {
-            return Ok(());
-        }
+    ) -> Result<RunRecord, ExternalError> {
+        let mut synced_run = run.clone();
         let mut group = GroupRecord::new(
             run.id,
             Some(pending.node_id),
@@ -620,6 +755,7 @@ impl ExternalRuntime {
             pending.start,
         );
         group.id = pending.group_id;
+        let mut tasks = Vec::new();
         for member in &pending.members {
             let mut task = TaskRecord::new(
                 pending.group_id,
@@ -636,11 +772,29 @@ impl ExternalRuntime {
             );
             task.id = member.task_id;
             group.member_task_ids.push(task.id);
-            self.store.insert_task(&task)?;
+            tasks.push(task);
         }
-        self.store.insert_group(&group)?;
+        let mut inserted = false;
+        for _ in 0..16 {
+            let current = self.store.load_run(run.id)?;
+            match self
+                .store
+                .insert_group_with_tasks(run.id, current.revision, None, &group, &tasks)
+            {
+                Ok(updated) => {
+                    synced_run = updated;
+                    inserted = true;
+                    break;
+                }
+                Err(StoreError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !inserted {
+            return Err(ExternalError::Conflict);
+        }
         self.advance_task_group(group.id)?;
-        Ok(())
+        Ok(synced_run)
     }
 
     fn activate_members(&self, group_id: GroupId) -> Result<(), ExternalError> {
@@ -831,10 +985,7 @@ fn cancel_tree_visited(
     let children = store
         .list_runs()?
         .into_iter()
-        .filter(|record| {
-            record.parent.is_some_and(|parent| parent.run_id == run_id)
-                && record.lifecycle == RunLifecycle::Active
-        })
+        .filter(|record| record.parent.is_some_and(|parent| parent.run_id == run_id))
         .map(|record| record.id)
         .collect::<Vec<_>>();
     for child_id in children {
@@ -843,6 +994,9 @@ fn cancel_tree_visited(
     let run = store.load_run(run_id)?;
     if run.lifecycle == RunLifecycle::Active {
         store.update_run(run_id, run.revision, |run| {
+            if run.lifecycle != RunLifecycle::Active {
+                return Ok(());
+            }
             run.lifecycle = RunLifecycle::Cancelled;
             if let Some(runner) = run.external_runner.as_mut() {
                 runner.cancel();
@@ -851,20 +1005,20 @@ fn cancel_tree_visited(
         })?;
     }
     for task in store.list_tasks(run_id)? {
-        if !task.stage.is_terminal() {
-            store.update_task(task.id, task.revision, |task| {
+        store.update_task(task.id, task.revision, |task| {
+            if !task.stage.is_terminal() {
                 task.stage = TaskStage::Cancelled;
-                Ok(())
-            })?;
-        }
+            }
+            Ok(())
+        })?;
     }
     for group in store.list_groups(run_id)? {
-        if !group.status.is_terminal() {
-            store.update_group(group.id, group.revision, |group| {
+        store.update_group(group.id, group.revision, |group| {
+            if !group.status.is_terminal() {
                 group.status = GroupStatus::Cancelled;
-                Ok(())
-            })?;
-        }
+            }
+            Ok(())
+        })?;
     }
     for call in store.list_calls(run_id)? {
         if matches!(
@@ -872,19 +1026,24 @@ fn cancel_tree_visited(
             CallStatus::PendingApproval | CallStatus::Approved | CallStatus::Running
         ) {
             store.update_call(call.id, |call| {
-                call.status = CallStatus::Cancelled;
+                if matches!(
+                    call.status,
+                    CallStatus::PendingApproval | CallStatus::Approved | CallStatus::Running
+                ) {
+                    call.status = CallStatus::Cancelled;
+                }
                 Ok(())
             })?;
         }
     }
     for approval in store.list_approvals(run_id)? {
-        if approval.status == crate::store::ApprovalStatus::Pending {
-            store.update_approval(approval.id, approval.revision, |approval| {
+        store.update_approval(approval.id, approval.revision, |approval| {
+            if approval.status == crate::store::ApprovalStatus::Pending {
                 approval.status = crate::store::ApprovalStatus::Cancelled;
                 approval.resolved_at_ms = Some(now_ms());
-                Ok(())
-            })?;
-        }
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -935,7 +1094,7 @@ pub fn agent_catalog(
         match &node.kind {
             crate::model::NodeKind::Agent(agent) => match agent.mode {
                 AgentMode::Embedded => embedded_agents += 1,
-                AgentMode::External => {
+                AgentMode::External | AgentMode::Orchestrator => {
                     external_agents += 1;
                     let tools = connected_tools(&run.workflow, node.id);
                     merge_catalog(&mut catalog, &agent.agent_id, tools)?;
@@ -958,7 +1117,7 @@ pub fn agent_catalog(
     }
     if embedded_agents > 0 {
         return Err(ExternalError::Invalid(
-            "external runs require every Agent node to use External mode".into(),
+            "external runs require every Agent node to use External or Orchestrator mode".into(),
         ));
     }
     Ok(catalog)
@@ -1005,10 +1164,45 @@ pub fn connected_tools(
 
 pub fn has_external_nodes(workflow: &crate::model::Workflow) -> bool {
     workflow.nodes.values().any(|node| match &node.kind {
-        crate::model::NodeKind::Agent(agent) => agent.mode == AgentMode::External,
+        crate::model::NodeKind::Agent(agent) => {
+            matches!(agent.mode, AgentMode::External | AgentMode::Orchestrator)
+        }
         crate::model::NodeKind::AgentGroup(_) => true,
         _ => false,
     })
+}
+
+pub fn is_orchestrator(run: &RunRecord, agent_id: &str) -> bool {
+    let Some(coordinator_id) = run.workflow.orchestrator_id() else {
+        return false;
+    };
+    run.workflow.nodes.get(&coordinator_id).is_some_and(|node| {
+        matches!(&node.kind, NodeKind::Agent(agent) if agent.mode == AgentMode::Orchestrator && agent.agent_id == agent_id)
+    })
+}
+
+pub fn orchestrator_workers(run: &RunRecord) -> Result<Vec<AgentMember>, ExternalError> {
+    let coordinator_id = run
+        .workflow
+        .orchestrator_id()
+        .ok_or_else(|| ExternalError::Invalid("workflow has no orchestrator".into()))?;
+    let mut workers = Vec::new();
+    for node in run.workflow.nodes.values() {
+        if node.id == coordinator_id {
+            continue;
+        }
+        match &node.kind {
+            NodeKind::Agent(agent) if agent.mode == AgentMode::External => {
+                workers.push(AgentMember {
+                    agent_id: agent.agent_id.clone(),
+                    instructions: agent.system_prompt.clone(),
+                });
+            }
+            NodeKind::AgentGroup(group) => workers.extend(group.members.iter().cloned()),
+            _ => {}
+        }
+    }
+    Ok(workers)
 }
 
 pub fn validate_external(workflow: &crate::model::Workflow) -> Result<(), String> {
@@ -1044,6 +1238,7 @@ pub fn validate_external(workflow: &crate::model::Workflow) -> Result<(), String
             "forseti_delegate",
             "forseti_start_tasks",
             "forseti_collect_tasks",
+            "forseti_orchestrator_workers",
         ]);
         for tools in catalog.values() {
             for tool in tools {
@@ -1055,6 +1250,41 @@ pub fn validate_external(workflow: &crate::model::Workflow) -> Result<(), String
         Ok(())
     })
     .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AgentDefinition, CommandTool, NodeKind, Point, PortId, Workflow};
+
+    #[test]
+    fn orchestrator_discovery_control_cannot_be_shadowed() {
+        let mut workflow = Workflow::default();
+        let tool = workflow.add_node(
+            NodeKind::Tool(CommandTool {
+                name: "forseti_orchestrator_workers".into(),
+                ..CommandTool::default()
+            }),
+            Point::default(),
+            None,
+        );
+        let agent = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                agent_id: "researcher".into(),
+                mode: AgentMode::External,
+                ..AgentDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        workflow
+            .connect(tool, PortId::Tools, agent, PortId::Tools)
+            .expect("connect tool");
+        assert_eq!(
+            validate_external(&workflow).expect_err("reserved control name"),
+            "tool forseti_orchestrator_workers shadows a control name"
+        );
+    }
 }
 
 pub fn ensure_review_ready(task: &TaskRecord, store: &Store) -> Result<bool, ExternalError> {

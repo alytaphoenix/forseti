@@ -129,6 +129,15 @@ pub enum ReviewResolution {
     Complete(String),
 }
 
+impl ReviewRecord {
+    pub fn artifact_text(&self) -> &str {
+        match &self.content {
+            ReviewContent::Plan { text } => text,
+            ReviewContent::Diff(snapshot) => &snapshot.raw,
+        }
+    }
+}
+
 pub fn submit_plan(store: &Store, task_id: TaskId, plan: &str) -> Result<ReviewRecord, StoreError> {
     if plan.trim().is_empty() {
         return Err(StoreError::Invalid("plan must not be empty".into()));
@@ -686,4 +695,37 @@ fn start_number(value: &str, prefix: char) -> u32 {
         .next()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_record_artifact_text_returns_full_plan_or_raw_diff() {
+        let plan = "line 1\nline 2\n";
+        let raw_diff = "diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let mut record = ReviewRecord {
+            format_version: 1,
+            revision: 1,
+            id: ReviewId(uuid::Uuid::new_v4()),
+            task_id: TaskId(uuid::Uuid::new_v4()),
+            kind: ReviewKind::Plan,
+            version: 1,
+            content: ReviewContent::Plan {
+                text: plan.to_owned(),
+            },
+            status: ReviewStatus::Pending,
+            overall_note: String::new(),
+            comments: Vec::new(),
+        };
+        assert_eq!(record.artifact_text(), plan);
+
+        record.kind = ReviewKind::Diff;
+        record.content = ReviewContent::Diff(DiffSnapshot {
+            raw: raw_diff.to_owned(),
+            files: Vec::new(),
+        });
+        assert_eq!(record.artifact_text(), raw_diff);
+    }
 }

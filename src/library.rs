@@ -316,6 +316,8 @@ fn validate_blueprint(blueprint: &NodeBlueprint) -> Result<(), String> {
                 .map_err(|error| format!("invalid conditional regex: {error}"))?;
             Ok(())
         }
+        NodeKind::Decision(_) => crate::decision::validate_kind(&blueprint.kind),
+        NodeKind::WebhookTrigger(_) => crate::webhook::validate_kind(&blueprint.kind),
         kind => crate::stage::validate_kind(kind),
     }
 }
@@ -413,7 +415,7 @@ fn migrate_favorite_ids(file: &mut LibraryFile) {
 }
 
 pub fn builtin_templates() -> Vec<NodeTemplate> {
-    let entries: [(&str, &str, &str, NodeKind); 34] = [
+    let entries: [(&str, &str, &str, NodeKind); 39] = [
         (
             "builtin:chat",
             "Chat",
@@ -461,6 +463,17 @@ pub fn builtin_templates() -> Vec<NodeTemplate> {
             NodeKind::Agent(crate::model::AgentDefinition {
                 agent_id: "researcher".into(),
                 mode: crate::model::AgentMode::External,
+                ..crate::model::AgentDefinition::default()
+            }),
+        ),
+        (
+            "builtin:agent-orchestrator",
+            "Orchestrator",
+            "Coordinate disconnected external workers through Forseti MCP; connect a data input and data output before validation passes.",
+            NodeKind::Agent(crate::model::AgentDefinition {
+                agent_id: "orchestrator".into(),
+                mode: crate::model::AgentMode::Orchestrator,
+                system_prompt: "You are the Forseti coordinator. First call forseti_orchestrator_workers. Delegate work with forseti_delegate, wait and collect results with forseti_collect_tasks, then call forseti_complete with the final answer. Do not delegate to yourself.".into(),
                 ..crate::model::AgentDefinition::default()
             }),
         ),
@@ -564,10 +577,28 @@ pub fn builtin_templates() -> Vec<NodeTemplate> {
             },
         ),
         (
+            "builtin:decision",
+            "Decision",
+            "Pick the next branch from ordered rules or a decision model.",
+            NodeKind::Decision(crate::model::DecisionDefinition::default()),
+        ),
+        (
+            "builtin:webhook-trigger",
+            "Webhook Trigger",
+            "Receive an authenticated localhost POST and start a durable run.",
+            NodeKind::WebhookTrigger(crate::model::WebhookTriggerDefinition::default()),
+        ),
+        (
             "builtin:output-text",
             "Text Output",
             "Display text or boolean results.",
             NodeKind::TextOutput,
+        ),
+        (
+            "builtin:rest-output",
+            "REST Output",
+            "Fire an HTTP request and record its status without emitting a response body.",
+            NodeKind::RestOutput(crate::model::HttpRequestDefinition::default()),
         ),
         (
             "builtin:output-code",
@@ -612,6 +643,12 @@ pub fn builtin_templates() -> Vec<NodeTemplate> {
             "Code Stage",
             "Run a program with received text on stdin; exit status routes the path.",
             NodeKind::CodeStage(crate::model::CodeStageDefinition::default()),
+        ),
+        (
+            "builtin:container",
+            "Container",
+            "Run an isolated command in a Lima container with only an explicit workspace mounted.",
+            NodeKind::Container(crate::model::ContainerDefinition::default()),
         ),
         (
             "builtin:file-read",
@@ -718,6 +755,34 @@ mod tests {
     }
 
     #[test]
+    fn decision_builtin_is_in_the_control_category() {
+        let catalog = builtin_templates();
+        let template = catalog
+            .iter()
+            .find(|template| template.id.as_str() == "builtin:decision")
+            .expect("Decision builtin");
+        assert_eq!(template.name, "Decision");
+        assert_eq!(template.blueprint.kind.template_category(), "Control");
+        assert!(!template.description.is_empty());
+    }
+
+    #[test]
+    fn trigger_container_and_rest_output_builtins_have_distinct_categories() {
+        let catalog = builtin_templates();
+        for (id, category) in [
+            ("builtin:webhook-trigger", "Triggers"),
+            ("builtin:container", "Pipeline"),
+            ("builtin:rest-output", "Output"),
+        ] {
+            let template = catalog
+                .iter()
+                .find(|template| template.id.as_str() == id)
+                .unwrap_or_else(|| panic!("{id} is missing from the builtin catalog"));
+            assert_eq!(template.blueprint.kind.template_category(), category);
+        }
+    }
+
+    #[test]
     fn custom_agent_and_tool_round_trip_with_ordered_favorites() {
         let root = TempDir::new().expect("tempdir");
         let path = root.path().join("library.json");
@@ -764,6 +829,43 @@ mod tests {
     }
 
     #[test]
+    fn custom_decision_and_webhook_templates_round_trip() {
+        let root = TempDir::new().expect("tempdir");
+        let path = root.path().join("library.json");
+        let catalog = TemplateCatalog::new(LibraryFile::default());
+        let mut decision = crate::model::DecisionDefinition::default();
+        decision.options[0].id = "ship".into();
+        decision.options[1].id = "hold".into();
+        decision.fallback = "hold".into();
+        let (file, decision_template) = catalog
+            .create(
+                "Release decision",
+                "custom options",
+                NodeBlueprint::new(NodeKind::Decision(decision)),
+            )
+            .expect("create decision");
+        let catalog = TemplateCatalog::new(file);
+        let (file, webhook_template) = catalog
+            .create(
+                "Webhook preset",
+                "custom hook",
+                NodeBlueprint::new(NodeKind::WebhookTrigger(
+                    crate::model::WebhookTriggerDefinition {
+                        path: "/hooks/release".into(),
+                        token_env: "RELEASE_WEBHOOK_TOKEN".into(),
+                    },
+                )),
+            )
+            .expect("create webhook");
+        save_library(&path, &file).expect("save library");
+        let loaded = load_library(&path).expect("load library");
+        assert_eq!(loaded, file);
+        let catalog = TemplateCatalog::new(loaded);
+        assert_eq!(catalog.get(&decision_template.id), Some(&decision_template));
+        assert_eq!(catalog.get(&webhook_template.id), Some(&webhook_template));
+    }
+
+    #[test]
     fn builtins_are_regenerated_and_deleting_custom_entry_removes_favorite() {
         let root = TempDir::new().expect("tempdir");
         let path = root.path().join("library.json");
@@ -788,6 +890,34 @@ mod tests {
         let file = catalog.delete(&custom.id).expect("delete");
         assert!(!file.favorite_template_ids.contains(&custom.id));
         assert!(!file.custom_templates.contains_key(&custom.id));
+    }
+
+    #[test]
+    fn orchestrator_builtin_has_stable_id_and_prompt() {
+        let builtins = builtin_templates();
+        let template = builtins
+            .iter()
+            .find(|template| template.id.as_str() == "builtin:agent-orchestrator")
+            .expect("orchestrator builtin");
+        assert_eq!(template.name, "Orchestrator");
+        let NodeKind::Agent(agent) = &template.blueprint.kind else {
+            panic!("expected an agent template");
+        };
+        assert_eq!(agent.agent_id, "orchestrator");
+        assert_eq!(agent.mode, crate::model::AgentMode::Orchestrator);
+        assert_eq!(agent.start, crate::model::StartPolicy::Immediate);
+        assert_eq!(
+            agent.system_prompt,
+            "You are the Forseti coordinator. First call forseti_orchestrator_workers. Delegate work with forseti_delegate, wait and collect results with forseti_collect_tasks, then call forseti_complete with the final answer. Do not delegate to yourself."
+        );
+        assert!(!template.description.is_empty());
+        let catalog = TemplateCatalog::new(LibraryFile::default());
+        assert!(
+            !catalog
+                .favorite_ids()
+                .iter()
+                .any(|id| id.as_str() == "builtin:agent-orchestrator")
+        );
     }
 
     #[test]

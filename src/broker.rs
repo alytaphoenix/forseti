@@ -149,6 +149,21 @@ impl Broker {
         if call.status == CallStatus::PendingApproval {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
+                let current_call = match self.store.load_call(call.id) {
+                    Ok(current) => current,
+                    Err(error) => {
+                        return self.denied(format!("could not read tool call: {error}"));
+                    }
+                };
+                if !matches!(
+                    current_call.status,
+                    CallStatus::PendingApproval | CallStatus::Approved
+                ) {
+                    guard.engaged = false;
+                    return current_call
+                        .result
+                        .unwrap_or_else(|| self.denied("tool call is no longer approved"));
+                }
                 let run = match self.store.load_run(run_id) {
                     Ok(run) => run,
                     Err(error) => {
@@ -165,7 +180,9 @@ impl Broker {
                 }
                 let approval = match self.store.approval_for_call(call.id) {
                     Ok(approval) => approval,
-                    Err(_) => continue,
+                    Err(error) => {
+                        return self.denied(format!("could not read tool approval: {error}"));
+                    }
                 };
                 match approval.status {
                     ApprovalStatus::Approved => {
@@ -195,7 +212,10 @@ impl Broker {
                             return self.denied(error);
                         }
                         let transitioned = self.store.update_call(call.id, |stored| {
-                            if stored.status != CallStatus::Approved {
+                            if !matches!(
+                                stored.status,
+                                CallStatus::PendingApproval | CallStatus::Approved
+                            ) {
                                 return Err(StoreError::Conflict);
                             }
                             stored.status = CallStatus::Running;
@@ -203,8 +223,12 @@ impl Broker {
                             stored.heartbeat_at_ms = Some(now_ms());
                             Ok(())
                         });
-                        if transitioned.is_ok() {
-                            break;
+                        match transitioned {
+                            Ok(_) => break,
+                            Err(StoreError::Conflict) => continue,
+                            Err(error) => {
+                                return self.denied(format!("could not update tool call: {error}"));
+                            }
                         }
                     }
                     ApprovalStatus::Rejected | ApprovalStatus::Cancelled => {
@@ -230,12 +254,29 @@ impl Broker {
             guard.engaged = false;
             return self.denied("run is not active");
         }
-        let _ = self.store.update_call(call.id, |stored| {
+        let marked_running = self.store.update_call(call.id, |stored| {
+            if !matches!(stored.status, CallStatus::Approved | CallStatus::Running) {
+                return Err(StoreError::Conflict);
+            }
             stored.status = CallStatus::Running;
             stored.owner_id = Some(self.owner_id);
             stored.heartbeat_at_ms = Some(now_ms());
             Ok(())
         });
+        match marked_running {
+            Ok(_) => {}
+            Err(StoreError::Conflict) => {
+                guard.engaged = false;
+                let stored = self.store.load_call(call.id).ok();
+                return stored
+                    .and_then(|call| call.result)
+                    .unwrap_or_else(|| self.denied("tool call is no longer approved"));
+            }
+            Err(error) => {
+                guard.engaged = false;
+                return self.denied(format!("could not update tool call: {error}"));
+            }
+        }
         let mut execution = Box::pin(match &call.tool {
             crate::model::AgentTool::Command(command) => futures::future::Either::Left(
                 tool::execute_command(command, &call.arguments, &working_dir),
@@ -370,12 +411,18 @@ impl Broker {
                 created_at_ms: now_ms(),
                 resolved_at_ms: None,
             });
-            if self
-                .store
-                .reserve_call(run.revision, &call, approval.as_ref())
-                .is_ok()
-            {
-                return Ok((call, approval));
+            match self.store.reserve_call(
+                run.revision,
+                run.workflow.policy.max_calls_per_run,
+                &call,
+                approval.as_ref(),
+            ) {
+                Ok(_) => return Ok((call, approval)),
+                Err(StoreError::Conflict) => continue,
+                Err(StoreError::Invalid(message)) if message == "run tool-call limit reached" => {
+                    return Err(message);
+                }
+                Err(error) => return Err(error.to_string()),
             }
         }
         Err("could not reserve tool call after 16 conflicts".into())
@@ -496,5 +543,307 @@ impl Drop for InterruptGuard {
             }
             Ok(())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AgentDefinition, DefaultEffect, Point, PortId, Workflow, WorkflowPolicy};
+    fn fixture(
+        root: &std::path::Path,
+        program_args: Vec<String>,
+        policy: WorkflowPolicy,
+    ) -> (
+        Arc<Store>,
+        crate::model::RunId,
+        crate::model::NodeId,
+        ToolInvocation,
+    ) {
+        let store = Store::open(root.join("runtime.redb")).expect("store");
+        let command = crate::model::CommandTool {
+            name: "writer".into(),
+            description: "write marker".into(),
+            parameters: serde_json::json!({"type": "object"}),
+            program: program_args[0].clone(),
+            args: program_args[1..].to_vec(),
+            timeout_secs: 5,
+            ..crate::model::CommandTool::default()
+        };
+        let mut workflow = Workflow::default();
+        workflow.policy = policy;
+        let tool = workflow.add_node(NodeKind::Tool(command), Point::default(), None);
+        let agent = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                agent_id: "worker".into(),
+                ..AgentDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        workflow
+            .connect(tool, PortId::Tools, agent, PortId::Tools)
+            .expect("connect tool");
+        let run = store
+            .create_run(None, root.to_path_buf(), workflow, None)
+            .expect("run");
+        let invocation = ToolInvocation {
+            run_id: run.id,
+            task_id: None,
+            node_id: Some(agent),
+            agent_id: "worker".into(),
+            tool: match &run.workflow.nodes[&tool].kind {
+                NodeKind::Tool(tool) => crate::model::AgentTool::Command(tool.clone()),
+                _ => unreachable!(),
+            },
+            arguments: serde_json::json!({}),
+        };
+        (store, run.id, agent, invocation)
+    }
+
+    #[tokio::test]
+    async fn concurrent_dispatches_cannot_exceed_call_limit_or_spawn_extra_process() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let marker = root.path().join("marker.txt");
+        let command_line = format!("printf 'x\\n' >> '{}'", marker.display());
+        let policy = WorkflowPolicy {
+            default_effect: DefaultEffect::Allow,
+            max_calls_per_run: Some(1),
+            ..WorkflowPolicy::default()
+        };
+        let (store, _run_id, _agent, invocation) = fixture(
+            root.path(),
+            vec!["/bin/sh".into(), "-c".into(), command_line],
+            policy,
+        );
+        let first = Broker::new(store.clone());
+        let second = Broker::new(store.clone());
+        let (left, right) = tokio::join!(
+            first.dispatch(invocation.clone()),
+            second.dispatch(invocation)
+        );
+        assert_ne!(left.is_error, right.is_error, "{left:?} {right:?}");
+        assert_eq!(store.list_calls(_run_id).unwrap().len(), 1);
+        assert_eq!(store.load_run(_run_id).unwrap().reserved_calls, 1);
+        let body = std::fs::read_to_string(&marker).expect("one command ran");
+        assert_eq!(body, "x\n");
+    }
+
+    #[tokio::test]
+    async fn cancelled_after_approval_and_missing_approval_never_execute() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let marker = root.path().join("cancelled-marker.txt");
+        let command_line = format!("touch '{}'", marker.display());
+        let (store, run_id, _agent, invocation) = fixture(
+            root.path(),
+            vec!["/bin/sh".into(), "-c".into(), command_line],
+            WorkflowPolicy::default(),
+        );
+        let broker = Broker::new(store.clone());
+
+        let (call, approval) = broker
+            .reserve(&invocation, RuleEffect::RequireApproval, vec![])
+            .expect("reserve approval call");
+        let approval = approval.expect("approval");
+        store
+            .update_approval(approval.id, approval.revision, |record| {
+                record.status = ApprovalStatus::Approved;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .update_call(call.id, |record| {
+                record.status = CallStatus::Cancelled;
+                Ok(())
+            })
+            .unwrap();
+        let cancelled_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            broker.execute(run_id, None, call.clone(), root.path().to_path_buf()),
+        )
+        .await
+        .expect("cancelled call returns promptly");
+        assert!(cancelled_result.is_error);
+        assert_eq!(
+            store.load_call(call.id).unwrap().status,
+            CallStatus::Cancelled
+        );
+
+        let orphan = CallRecord {
+            status: CallStatus::PendingApproval,
+            id: uuid::Uuid::new_v4(),
+            owner_id: None,
+            heartbeat_at_ms: None,
+            ..call
+        };
+        store.insert_call(&orphan).unwrap();
+        let missing_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            broker.execute(run_id, None, orphan, root.path().to_path_buf()),
+        )
+        .await
+        .expect("missing approval returns promptly");
+        assert!(missing_result.is_error);
+        assert!(
+            missing_result
+                .content
+                .contains("could not read tool approval"),
+            "{}",
+            missing_result.content
+        );
+        assert!(!marker.exists(), "neither call may run its program");
+    }
+
+    #[tokio::test]
+    async fn broker_authorization_matrix_denies_without_side_effects_and_allows_valid_calls() {
+        fn build(
+            root: &std::path::Path,
+            policy: WorkflowPolicy,
+            schema: serde_json::Value,
+            marker: &std::path::Path,
+        ) -> (Arc<Store>, crate::model::RunId, ToolInvocation) {
+            let store = Store::open(root.join("runtime.redb")).expect("store");
+            let command = crate::model::CommandTool {
+                name: "writer".into(),
+                description: "touch marker".into(),
+                parameters: schema,
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), format!("touch '{}'", marker.display())],
+                timeout_secs: 5,
+                ..crate::model::CommandTool::default()
+            };
+            let mut workflow = Workflow::default();
+            workflow.policy = policy;
+            let tool = workflow.add_node(NodeKind::Tool(command), Point::default(), None);
+            let agent = workflow.add_node(
+                NodeKind::Agent(AgentDefinition {
+                    agent_id: "worker".into(),
+                    ..AgentDefinition::default()
+                }),
+                Point::default(),
+                None,
+            );
+            workflow
+                .connect(tool, PortId::Tools, agent, PortId::Tools)
+                .unwrap();
+            let run = store
+                .create_run(None, root.to_path_buf(), workflow, None)
+                .expect("run");
+            let invocation = ToolInvocation {
+                run_id: run.id,
+                task_id: None,
+                node_id: Some(agent),
+                agent_id: "worker".into(),
+                tool: crate::model::AgentTool::Command(tool_command(&run.workflow, tool)),
+                arguments: serde_json::json!({"note": "go"}),
+            };
+            (store, run.id, invocation)
+        }
+        fn tool_command(
+            workflow: &Workflow,
+            id: crate::model::NodeId,
+        ) -> crate::model::CommandTool {
+            match &workflow.nodes[&id].kind {
+                NodeKind::Tool(command) => command.clone(),
+                _ => unreachable!(),
+            }
+        }
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["note"],
+            "properties": {"note": {"type": "string"}}
+        });
+
+        // Allowed path runs once and marks the call Succeeded.
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let marker = root.path().join("allowed.marker");
+        let (store, run_id, invocation) = build(
+            root.path(),
+            WorkflowPolicy::legacy_allow(),
+            schema.clone(),
+            &marker,
+        );
+        let allowed = Broker::new(store.clone()).dispatch(invocation).await;
+        assert!(!allowed.is_error, "{allowed:?}");
+        assert!(marker.exists());
+        assert_eq!(
+            store.list_calls(run_id).unwrap()[0].status,
+            CallStatus::Succeeded
+        );
+
+        // Invalid schema arguments are denied before reserving a call.
+        let root_invalid = tempfile::TempDir::new().expect("tempdir");
+        let marker_invalid = root_invalid.path().join("invalid.marker");
+        let (store_invalid, run_invalid, mut bad_args) = build(
+            root_invalid.path(),
+            WorkflowPolicy::legacy_allow(),
+            schema.clone(),
+            &marker_invalid,
+        );
+        bad_args.arguments = serde_json::json!({});
+        let result = Broker::new(store_invalid.clone()).dispatch(bad_args).await;
+        assert!(result.is_error);
+        assert!(!marker_invalid.exists());
+        assert!(store_invalid.list_calls(run_invalid).unwrap().is_empty());
+
+        // Denied policy leaves a tool_denied audit event and no side effect.
+        let root_policy = tempfile::TempDir::new().expect("tempdir");
+        let marker_policy = root_policy.path().join("policy.marker");
+        let (store_policy, run_policy, invocation) = build(
+            root_policy.path(),
+            WorkflowPolicy::default(),
+            schema.clone(),
+            &marker_policy,
+        );
+        let result = Broker::new(store_policy.clone()).dispatch(invocation).await;
+        assert!(
+            result.is_error && result.content.contains("policy denied"),
+            "{result:?}"
+        );
+        assert!(!marker_policy.exists());
+        assert!(
+            store_policy
+                .load_audit(run_policy, 50)
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == "tool_denied")
+        );
+
+        // Wrong agent, wrong run, disconnected tool, and unknown task never touch disk.
+        for mutate in [
+            (|inv: &mut ToolInvocation| inv.agent_id = "other".into()) as fn(&mut ToolInvocation),
+            |inv: &mut ToolInvocation| {
+                inv.run_id = crate::model::RunId(uuid::Uuid::new_v4());
+            },
+            |inv: &mut ToolInvocation| {
+                if let crate::model::AgentTool::Command(command) = &mut inv.tool {
+                    command.name = "unconnected".into();
+                }
+            },
+            |inv: &mut ToolInvocation| {
+                inv.task_id = Some(crate::model::TaskId(uuid::Uuid::new_v4()));
+            },
+        ] {
+            let root_case = tempfile::TempDir::new().expect("tempdir");
+            let marker_case = root_case.path().join("denied.marker");
+            let (store_case, run_case, mut invocation) = build(
+                root_case.path(),
+                WorkflowPolicy::legacy_allow(),
+                schema.clone(),
+                &marker_case,
+            );
+            mutate(&mut invocation);
+            let result = Broker::new(store_case.clone()).dispatch(invocation).await;
+            assert!(result.is_error, "{result:?}");
+            assert!(!marker_case.exists());
+            assert!(
+                !store_case
+                    .list_calls(run_case)
+                    .unwrap()
+                    .iter()
+                    .any(|call| call.status == CallStatus::Succeeded)
+            );
+        }
     }
 }

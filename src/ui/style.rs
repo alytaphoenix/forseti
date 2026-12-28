@@ -8,6 +8,7 @@ use iced::{
         button, column, container, row, scrollable, space, text,
         text_editor::{self},
         text_input::{self, TextInput},
+        tooltip,
     },
 };
 
@@ -29,7 +30,7 @@ pub const BORDER: Color = Color::from_rgb8(0x2C, 0x35, 0x42);
 pub const BORDER_STRONG: Color = Color::from_rgb8(0x3B, 0x47, 0x59);
 pub const TEXT: Color = Color::from_rgb8(0xEE, 0xF2, 0xF7);
 pub const TEXT_MUTED: Color = Color::from_rgb8(0x9A, 0xA8, 0xBC);
-pub const TEXT_DIM: Color = Color::from_rgb8(0x6F, 0x7F, 0x96);
+pub const TEXT_DIM: Color = Color::from_rgb8(0x85, 0x93, 0xA8);
 pub const PRIMARY: Color = Color::from_rgb8(0x5A, 0xC8, 0xFA);
 pub const PRIMARY_HOVER: Color = Color::from_rgb8(0x7D, 0xD3, 0xFC);
 pub const PINK: Color = Color::from_rgb8(0xF4, 0x72, 0xB6);
@@ -60,31 +61,43 @@ pub const SPACE_XL: f32 = 24.0;
 pub const SPACE_2XL: f32 = 32.0;
 
 /// Outer window padding.
-pub const SHELL_PADDING: f32 = 20.0;
+pub const SHELL_PADDING: f32 = 16.0;
 /// Gap between shell panels.
-pub const PANEL_GAP: f32 = 16.0;
-pub const TOOLBAR_HEIGHT: f32 = 64.0;
-pub const CANVAS_HEADER_HEIGHT: f32 = 44.0;
-pub const SIDEBAR_WIDTH: f32 = 264.0;
-pub const INSPECTOR_WIDTH: f32 = 320.0;
+pub const PANEL_GAP: f32 = 12.0;
+pub const TOOLBAR_HEIGHT: f32 = 72.0;
+pub const CANVAS_HEADER_HEIGHT: f32 = 48.0;
+pub const SIDEBAR_WIDTH: f32 = 248.0;
+pub const INSPECTOR_WIDTH: f32 = 360.0;
 
 // ------------------------------------------------------------- typography ---
 
 pub const TEXT_BODY: f32 = 14.0;
-pub const TEXT_SECONDARY: f32 = 12.0;
-pub const TEXT_OVERLINE: f32 = 11.0;
+pub const TEXT_SECONDARY: f32 = 13.0;
+pub const TEXT_OVERLINE: f32 = 12.0;
 pub const TEXT_PANEL_TITLE: f32 = 18.0;
 pub const TEXT_TITLE: f32 = 20.0;
 pub const TEXT_MONO: f32 = 13.0;
 
 /// Comfortable pill button padding.
-pub const BUTTON_PADDING: [f32; 2] = [7.0, 14.0];
+pub const BUTTON_PADDING: [f32; 2] = [9.0, 14.0];
 /// Compact pill padding for inline row actions.
-pub const COMPACT_PADDING: [f32; 2] = [SPACE_XS, SPACE_MD];
+pub const COMPACT_PADDING: [f32; 2] = [6.0, 12.0];
 
 /// A pill button in one of the shared button styles.
 pub fn pill(
-    label: &'static str,
+    label: impl Into<String>,
+    button_style: fn(&Theme, button::Status) -> button::Style,
+    on_press: Option<Message>,
+) -> Element<'static, Message> {
+    button(text(label.into()).size(TEXT_BODY))
+        .padding(BUTTON_PADDING)
+        .style(button_style)
+        .on_press_maybe(on_press)
+        .into()
+}
+
+pub fn tab_button(
+    label: String,
     button_style: fn(&Theme, button::Status) -> button::Style,
     on_press: Option<Message>,
 ) -> Element<'static, Message> {
@@ -97,11 +110,11 @@ pub fn pill(
 
 /// A compact pill for inline rows.
 pub fn compact_pill(
-    label: &'static str,
+    label: impl Into<String>,
     button_style: fn(&Theme, button::Status) -> button::Style,
     on_press: Option<Message>,
 ) -> Element<'static, Message> {
-    button(text(label).size(TEXT_SECONDARY))
+    button(text(label.into()).size(TEXT_SECONDARY))
         .padding(COMPACT_PADDING)
         .style(button_style)
         .on_press_maybe(on_press)
@@ -507,6 +520,7 @@ pub fn kind_color(category: &str) -> Color {
         "Agent" => PINK,
         "Tool" => TOOL,
         "Logic" => WARNING,
+        "Triggers" => WARNING,
         "Control" => SUCCESS,
         _ => NEUTRAL,
     }
@@ -647,26 +661,62 @@ pub fn status_badge(label: &'static str, color: Color) -> Element<'static, Messa
 
 /// Centered placeholder for an empty list or unselected panel.
 pub fn empty_state(title: &'static str, body: &'static str) -> Element<'static, Message> {
-    container(
-        column![
-            text(title)
-                .size(TEXT_BODY)
-                .font(semibold())
-                .color(TEXT_MUTED)
-                .align_x(Alignment::Center)
-                .width(Length::Fill),
-            text(body)
+    actionable_empty_state(title, body, Vec::new())
+}
+
+pub fn actionable_empty_state(
+    title: &'static str,
+    body: &'static str,
+    actions: Vec<Element<'static, Message>>,
+) -> Element<'static, Message> {
+    let mut content = column![
+        text(title)
+            .size(TEXT_BODY)
+            .font(semibold())
+            .color(TEXT_MUTED)
+            .align_x(Alignment::Center)
+            .width(Length::Fill),
+        text(body)
+            .size(TEXT_SECONDARY)
+            .color(TEXT_DIM)
+            .align_x(Alignment::Center)
+            .width(Length::Fill),
+    ]
+    .spacing(SPACE_SM)
+    .width(Length::Fill);
+    if !actions.is_empty() {
+        let mut buttons = row![].spacing(SPACE_SM).align_y(Alignment::Center);
+        for action in actions {
+            buttons = buttons.push(action);
+        }
+        content = content.push(
+            container(buttons)
+                .width(Length::Fill)
+                .center_x(Length::Fill),
+        );
+    }
+    container(content)
+        .padding([SPACE_XL, SPACE_MD])
+        .width(Length::Fill)
+        .style(card_style)
+        .into()
+}
+
+pub fn with_tooltip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    description: &str,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(
+            text(description.to_owned())
                 .size(TEXT_SECONDARY)
-                .color(TEXT_DIM)
-                .align_x(Alignment::Center)
-                .width(Length::Fill),
-        ]
-        .spacing(SPACE_SM)
-        .width(Length::Fill),
+                .color(TEXT),
+        )
+        .padding([SPACE_XS, SPACE_SM])
+        .style(card_style),
+        tooltip::Position::Top,
     )
-    .padding([SPACE_XL, SPACE_MD])
-    .width(Length::Fill)
-    .style(card_style)
     .into()
 }
 
@@ -707,6 +757,11 @@ fn edge_callout(
         ..container::Style::default()
     })
     .into()
+}
+
+/// Shared error surface for structured, scrollable error summaries.
+pub fn error_panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    edge_callout(ERROR, SPACE_MD, content.into())
 }
 
 /// Error callout with an optional dismiss action.

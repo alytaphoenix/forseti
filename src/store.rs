@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -11,7 +11,7 @@ use crate::{
     conversation::{
         CONVERSATION_FORMAT_VERSION, ConversationId, ConversationMessage, ConversationRecord,
     },
-    model::{AgentTool, GroupId, NodeId, RunId, TaskId, Workflow},
+    model::{AgentSessionId, AgentTool, GroupId, NodeId, RunId, TabId, TaskId, Workflow},
     run::Runner,
     task::{GroupRecord, MessageAuthor, TaskRecord},
     tool::CommandResult,
@@ -26,6 +26,7 @@ const REVIEWS: TableDefinition<&str, &[u8]> = TableDefinition::new("reviews");
 const AUDIT: TableDefinition<&str, &[u8]> = TableDefinition::new("audit_events");
 const CONVERSATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("conversations");
 const CONVERSATION_SEQ: TableDefinition<&str, u64> = TableDefinition::new("conversation_sequence");
+const NOTIFICATIONS: TableDefinition<&str, u64> = TableDefinition::new("notifications");
 const CONVERSATION_SEQ_KEY: &str = "next";
 const FORMAT_VERSION: u32 = 1;
 
@@ -52,6 +53,23 @@ pub enum RunLifecycle {
     Cancelled,
     Completed,
     Failed,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunActivity {
+    pub tasks: Vec<TaskRecord>,
+    pub groups: Vec<GroupRecord>,
+    pub approvals: Vec<ApprovalRecord>,
+    pub calls: Vec<CallRecord>,
+    pub reviews: Vec<crate::review::ReviewRecord>,
+    pub audit: Vec<AuditEvent>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StoreSnapshot {
+    pub runs: Vec<RunRecord>,
+    pub owned_runs: BTreeMap<TabId, BTreeSet<RunId>>,
+    pub activity: BTreeMap<RunId, RunActivity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +277,7 @@ impl Store {
             txn.open_table(RUNS).map_err(db_error)?;
             txn.open_table(CONVERSATIONS).map_err(db_error)?;
             txn.open_table(CONVERSATION_SEQ).map_err(db_error)?;
+            txn.open_table(NOTIFICATIONS).map_err(db_error)?;
             txn.open_table(TASKS).map_err(db_error)?;
             txn.open_table(GROUPS).map_err(db_error)?;
             txn.open_table(CALLS).map_err(db_error)?;
@@ -401,6 +420,122 @@ impl Store {
         Ok(records)
     }
 
+    pub fn runtime_snapshot(
+        &self,
+        owned_roots: &BTreeMap<TabId, BTreeSet<RunId>>,
+        selected_run: Option<RunId>,
+    ) -> Result<StoreSnapshot, StoreError> {
+        let runs = self.list_runs()?;
+        let mut parents = BTreeMap::new();
+        for run in &runs {
+            if let Some(parent) = run.parent {
+                parents.insert(run.id, parent.run_id);
+            }
+        }
+        let mut owned_runs = BTreeMap::new();
+        let mut detail_roots = BTreeSet::new();
+        for (tab_id, roots) in owned_roots {
+            let mut set = roots.clone();
+            let mut queue: Vec<RunId> = roots.iter().copied().collect();
+            let mut visited: BTreeSet<RunId> = set.iter().copied().collect();
+            while let Some(run_id) = queue.pop() {
+                for (child, parent) in &parents {
+                    if parent == &run_id && visited.insert(*child) {
+                        set.insert(*child);
+                        queue.push(*child);
+                    }
+                }
+            }
+            detail_roots.extend(set.iter().copied());
+            owned_runs.insert(*tab_id, set);
+        }
+        if let Some(selected) = selected_run {
+            detail_roots.insert(selected);
+        }
+
+        let tasks: Vec<TaskRecord> = self
+            .list_records::<TaskRecord>(TASKS)?
+            .into_iter()
+            .filter(|task| detail_roots.contains(&task.run_id))
+            .collect();
+        let groups: Vec<GroupRecord> = self
+            .list_records::<GroupRecord>(GROUPS)?
+            .into_iter()
+            .filter(|group| detail_roots.contains(&group.run_id))
+            .collect();
+        let approvals: Vec<ApprovalRecord> = self
+            .list_records::<ApprovalRecord>(APPROVALS)?
+            .into_iter()
+            .filter(|approval| detail_roots.contains(&approval.run_id))
+            .collect();
+        let calls: Vec<CallRecord> = self
+            .list_records::<CallRecord>(CALLS)?
+            .into_iter()
+            .filter(|call| detail_roots.contains(&call.run_id))
+            .collect();
+        let task_ids: BTreeSet<TaskId> = tasks.iter().map(|task| task.id).collect();
+        let reviews: Vec<crate::review::ReviewRecord> = self
+            .list_records::<crate::review::ReviewRecord>(REVIEWS)?
+            .into_iter()
+            .filter(|review| task_ids.contains(&review.task_id))
+            .collect();
+        let mut audit_all: Vec<AuditEvent> = self
+            .list_records::<AuditEvent>(AUDIT)?
+            .into_iter()
+            .filter(|event| detail_roots.contains(&event.run_id))
+            .collect();
+        audit_all.sort_by_key(|event| (event.run_id.0, event.sequence));
+
+        let mut activity = BTreeMap::new();
+        for run_id in detail_roots {
+            let run_tasks: Vec<_> = tasks
+                .iter()
+                .filter(|task| task.run_id == run_id)
+                .cloned()
+                .collect();
+            let run_task_ids: BTreeSet<_> = run_tasks.iter().map(|task| task.id).collect();
+            let mut run_audit: Vec<_> = audit_all
+                .iter()
+                .filter(|event| event.run_id == run_id)
+                .cloned()
+                .collect();
+            let start = run_audit.len().saturating_sub(200);
+            run_audit = run_audit.split_off(start);
+            activity.insert(
+                run_id,
+                RunActivity {
+                    tasks: run_tasks,
+                    groups: groups
+                        .iter()
+                        .filter(|group| group.run_id == run_id)
+                        .cloned()
+                        .collect(),
+                    approvals: approvals
+                        .iter()
+                        .filter(|approval| approval.run_id == run_id)
+                        .cloned()
+                        .collect(),
+                    calls: calls
+                        .iter()
+                        .filter(|call| call.run_id == run_id)
+                        .cloned()
+                        .collect(),
+                    reviews: reviews
+                        .iter()
+                        .filter(|review| run_task_ids.contains(&review.task_id))
+                        .cloned()
+                        .collect(),
+                    audit: run_audit,
+                },
+            );
+        }
+        Ok(StoreSnapshot {
+            runs,
+            owned_runs,
+            activity,
+        })
+    }
+
     pub fn update_run(
         &self,
         id: RunId,
@@ -451,11 +586,13 @@ impl Store {
             .map_err(|error| StoreError::Database(error.to_string()))?;
         let record = {
             let mut sequence = txn.open_table(CONVERSATION_SEQ).map_err(db_error)?;
-            let next = sequence
-                .get(CONVERSATION_SEQ_KEY)
-                .map_err(db_error)?
-                .map(|current| current.value() + 1)
-                .unwrap_or(1);
+            let next = match sequence.get(CONVERSATION_SEQ_KEY).map_err(db_error)? {
+                Some(current) => current
+                    .value()
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Invalid("conversation sequence exhausted".into()))?,
+                None => 1,
+            };
             sequence
                 .insert(CONVERSATION_SEQ_KEY, next)
                 .map_err(db_error)?;
@@ -468,6 +605,7 @@ impl Store {
                 title: title.to_owned(),
                 created_at_ms: now,
                 revision: 1,
+                dock_session: None,
                 messages: Vec::new(),
             };
             let bytes = encode(&record)?;
@@ -483,6 +621,101 @@ impl Store {
 
     pub fn load_conversation(&self, id: ConversationId) -> Result<ConversationRecord, StoreError> {
         self.get(CONVERSATIONS, &id.0.to_string())
+    }
+
+    /// Idempotently create (or find) the durable conversation for a dock session.
+    pub fn create_dock_conversation(
+        &self,
+        session_id: AgentSessionId,
+        workflow_path: Option<PathBuf>,
+        title: &str,
+    ) -> Result<ConversationRecord, StoreError> {
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        let existing = {
+            let table = txn.open_table(CONVERSATIONS).map_err(db_error)?;
+            let mut found = None;
+            for entry in table.iter().map_err(db_error)? {
+                let (_, value) = entry.map_err(db_error)?;
+                let record = decode::<ConversationRecord>(value.value())?;
+                if record.dock_session == Some(session_id) {
+                    found = Some(record);
+                    break;
+                }
+            }
+            found
+        };
+        if let Some(record) = existing {
+            txn.commit().map_err(db_error)?;
+            return Ok(record);
+        }
+        let record = {
+            let mut sequence = txn.open_table(CONVERSATION_SEQ).map_err(db_error)?;
+            let next = match sequence.get(CONVERSATION_SEQ_KEY).map_err(db_error)? {
+                Some(current) => current
+                    .value()
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Invalid("conversation sequence exhausted".into()))?,
+                None => 1,
+            };
+            sequence
+                .insert(CONVERSATION_SEQ_KEY, next)
+                .map_err(db_error)?;
+            drop(sequence);
+            let record = ConversationRecord {
+                format_version: CONVERSATION_FORMAT_VERSION,
+                id: ConversationId(next),
+                workflow_path,
+                title: title.to_owned(),
+                created_at_ms: crate::task::now_ms(),
+                revision: 1,
+                dock_session: Some(session_id),
+                messages: Vec::new(),
+            };
+            let bytes = encode(&record)?;
+            let mut table = txn.open_table(CONVERSATIONS).map_err(db_error)?;
+            table
+                .insert(record.id.0.to_string().as_str(), bytes.as_slice())
+                .map_err(db_error)?;
+            record
+        };
+        txn.commit().map_err(db_error)?;
+        Ok(record)
+    }
+
+    pub fn dock_conversations(
+        &self,
+        sessions: &BTreeSet<AgentSessionId>,
+    ) -> Result<BTreeMap<AgentSessionId, ConversationRecord>, StoreError> {
+        let mut result = BTreeMap::new();
+        for record in self.list_records::<ConversationRecord>(CONVERSATIONS)? {
+            if let Some(session_id) = record.dock_session {
+                if sessions.contains(&session_id) {
+                    result.insert(session_id, record);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn claim_notification(&self, key: &str, claimed_at_ms: u64) -> Result<bool, StoreError> {
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        let inserted = {
+            let mut table = txn.open_table(NOTIFICATIONS).map_err(db_error)?;
+            if table.get(key).map_err(db_error)?.is_some() {
+                false
+            } else {
+                table.insert(key, claimed_at_ms).map_err(db_error)?;
+                true
+            }
+        };
+        txn.commit().map_err(db_error)?;
+        Ok(inserted)
     }
 
     /// Conversations newest first; `None` lists every workflow's conversations. A
@@ -612,6 +845,135 @@ impl Store {
         self.insert(GROUPS, &group.id.0.to_string(), group)
     }
 
+    pub fn insert_group_with_tasks(
+        &self,
+        run_id: RunId,
+        expected_run_revision: u64,
+        max_tasks_per_run: Option<u32>,
+        group: &GroupRecord,
+        tasks: &[TaskRecord],
+    ) -> Result<RunRecord, StoreError> {
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        let mut run = {
+            let table = txn.open_table(RUNS).map_err(db_error)?;
+            let key = run_id.0.to_string();
+            let bytes = table
+                .get(key.as_str())
+                .map_err(db_error)?
+                .ok_or(StoreError::NotFound)?;
+            decode::<RunRecord>(bytes.value())?
+        };
+        if run.revision != expected_run_revision || run.id != run_id || group.run_id != run_id {
+            return Err(StoreError::Conflict);
+        }
+        if tasks.iter().any(|task| task.run_id != run_id) {
+            return Err(StoreError::Conflict);
+        }
+
+        let existing_group = {
+            let table = txn.open_table(GROUPS).map_err(db_error)?;
+            let key = group.id.0.to_string();
+            table
+                .get(key.as_str())
+                .map_err(db_error)?
+                .map(|bytes| decode::<GroupRecord>(bytes.value()))
+                .transpose()?
+        };
+        let group_existed = existing_group.is_some();
+        let mut reconciled_group = existing_group.unwrap_or_else(|| group.clone());
+        let mut group_changed = false;
+        if group_existed {
+            if reconciled_group.node_id != group.node_id
+                || reconciled_group.parent_task_id != group.parent_task_id
+                || reconciled_group.title != group.title
+                || reconciled_group.flow != group.flow
+                || reconciled_group.start != group.start
+            {
+                return Err(StoreError::Conflict);
+            }
+            for task_id in &group.member_task_ids {
+                if !reconciled_group.member_task_ids.contains(task_id) {
+                    reconciled_group.member_task_ids.push(*task_id);
+                    group_changed = true;
+                }
+            }
+            if group_changed {
+                reconciled_group.revision = reconciled_group
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Invalid("group revision exhausted".into()))?;
+            }
+        }
+
+        let mut current_tasks = 0_u64;
+        let mut missing_tasks = Vec::new();
+        {
+            let table = txn.open_table(TASKS).map_err(db_error)?;
+            for entry in table.iter().map_err(db_error)? {
+                let (_, value) = entry.map_err(db_error)?;
+                let task = decode::<TaskRecord>(value.value())?;
+                if task.run_id == run_id {
+                    current_tasks = current_tasks.saturating_add(1);
+                }
+            }
+            for task in tasks {
+                let key = task.id.0.to_string();
+                if let Some(bytes) = table.get(key.as_str()).map_err(db_error)? {
+                    let existing = decode::<TaskRecord>(bytes.value())?;
+                    if existing.run_id != task.run_id
+                        || existing.group_id != task.group_id
+                        || existing.agent_id != task.agent_id
+                    {
+                        return Err(StoreError::Conflict);
+                    }
+                } else {
+                    missing_tasks.push(task.clone());
+                }
+            }
+        }
+        if let Some(limit) = max_tasks_per_run {
+            if current_tasks.saturating_add(missing_tasks.len() as u64) > u64::from(limit) {
+                return Err(StoreError::Invalid("task budget reached".into()));
+            }
+        }
+
+        let changed = !group_existed || group_changed || !missing_tasks.is_empty();
+        if changed {
+            run.revision = run
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Invalid("run revision exhausted".into()))?;
+            run.updated_at_ms = crate::task::now_ms();
+        }
+        {
+            let mut groups = txn.open_table(GROUPS).map_err(db_error)?;
+            if !group_existed || group_changed {
+                groups
+                    .insert(
+                        reconciled_group.id.0.to_string().as_str(),
+                        encode(&reconciled_group)?.as_slice(),
+                    )
+                    .map_err(db_error)?;
+            }
+            let mut task_table = txn.open_table(TASKS).map_err(db_error)?;
+            for task in &missing_tasks {
+                task_table
+                    .insert(task.id.0.to_string().as_str(), encode(task)?.as_slice())
+                    .map_err(db_error)?;
+            }
+            if changed {
+                let mut runs = txn.open_table(RUNS).map_err(db_error)?;
+                runs.insert(run.id.0.to_string().as_str(), encode(&run)?.as_slice())
+                    .map_err(db_error)?;
+            }
+        }
+        txn.commit().map_err(db_error)?;
+        Ok(run)
+    }
+
     pub fn load_group(&self, id: GroupId) -> Result<GroupRecord, StoreError> {
         self.get(GROUPS, &id.0.to_string())
     }
@@ -704,6 +1066,7 @@ impl Store {
     pub fn reserve_call(
         &self,
         expected_run_revision: u64,
+        max_calls_per_run: Option<u32>,
         call: &CallRecord,
         approval: Option<&ApprovalRecord>,
     ) -> Result<RunRecord, StoreError> {
@@ -722,6 +1085,11 @@ impl Store {
         };
         if run.revision != expected_run_revision || call.run_id != run.id {
             return Err(StoreError::Conflict);
+        }
+        if let Some(limit) = max_calls_per_run
+            && run.reserved_calls >= u64::from(limit)
+        {
+            return Err(StoreError::Invalid("run tool-call limit reached".into()));
         }
         run.reserved_calls = run
             .reserved_calls
@@ -1478,6 +1846,164 @@ mod tests {
                 .post_run_replies(plain.id, &runner)
                 .expect("answer nowhere"),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_reply_recovery_is_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("runtime.redb")).unwrap();
+        let conversation = store.create_conversation(None, "recover").unwrap();
+        let (workflow, runner, _) = chat_run("recovered answer").await;
+        let run = store
+            .create_run_in_conversation(
+                conversation.id,
+                None,
+                dir.path().to_path_buf(),
+                workflow,
+                Some(runner),
+            )
+            .unwrap();
+        store
+            .update_run(run.id, run.revision, |record| {
+                record.lifecycle = RunLifecycle::Completed;
+                Ok(())
+            })
+            .unwrap();
+        let runtime = crate::external::ExternalRuntime::new(
+            store.clone(),
+            RunServices {
+                run_id: run.id,
+                dispatcher: Arc::new(crate::broker::Broker::new(store.clone())),
+            },
+        );
+        runtime.recover(run.id).unwrap();
+        assert_eq!(
+            runtime.pump(run.id).await.unwrap(),
+            crate::external::PumpResult::Finished(RunLifecycle::Completed)
+        );
+        runtime.recover(run.id).unwrap();
+        let messages = &store.load_conversation(conversation.id).unwrap().messages;
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.author == MessageAuthor::Agent)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn notification_claim_is_persistent_and_atomic_across_handles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("claims.redb");
+        let store = Store::open(&path).expect("store");
+        assert!(
+            store
+                .claim_notification("human:r1:n1", 100)
+                .expect("first claim")
+        );
+        assert!(
+            !store
+                .claim_notification("human:r1:n1", 101)
+                .expect("second claim")
+        );
+        drop(store);
+
+        let reopened = Store::open(&path).expect("reopen");
+        assert!(
+            !reopened
+                .claim_notification("human:r1:n1", 102)
+                .expect("after reopen")
+        );
+        drop(reopened);
+
+        let first = Store::open(&path).expect("handle A");
+        let second = Store::open(&path).expect("handle B");
+        let barrier = std::sync::Barrier::new(2);
+        let trues = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for store in [&first, &second] {
+                let barrier = &barrier;
+                let trues = &trues;
+                scope.spawn(move || {
+                    barrier.wait();
+                    if store
+                        .claim_notification("approval:r2:c1", 200)
+                        .expect("claim")
+                    {
+                        trues.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(trues.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn runtime_snapshot_expands_owned_roots_and_keeps_selected_run_unowned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("snapshot.redb")).expect("store");
+        let source = dir.path().join("wf.forseti.json");
+        let root = store
+            .create_run(
+                Some(source.clone()),
+                dir.path().to_path_buf(),
+                Workflow::default(),
+                None,
+            )
+            .expect("root run");
+        let child_workflow = Workflow::default();
+        let runner = Runner::new(child_workflow.clone(), dir.path().to_path_buf()).expect("runner");
+        let child = store
+            .create_workflow_run(
+                WorkflowCallParent {
+                    run_id: root.id,
+                    task_id: None,
+                    call_id: uuid::Uuid::new_v4(),
+                },
+                source,
+                dir.path().to_path_buf(),
+                child_workflow,
+                runner,
+            )
+            .expect("child run");
+        let other = store
+            .create_run(None, dir.path().to_path_buf(), Workflow::default(), None)
+            .expect("other run");
+
+        let tab_id = TabId(1);
+        let mut roots = BTreeMap::new();
+        roots.insert(tab_id, BTreeSet::from([root.id]));
+        let snapshot = store
+            .runtime_snapshot(&roots, Some(other.id))
+            .expect("snapshot");
+        let owned = &snapshot.owned_runs[&tab_id];
+        assert!(owned.contains(&root.id));
+        assert!(owned.contains(&child.id));
+        assert!(!owned.contains(&other.id));
+        assert!(snapshot.activity.contains_key(&root.id));
+        assert!(snapshot.activity.contains_key(&child.id));
+        assert!(snapshot.activity.contains_key(&other.id));
+    }
+
+    #[test]
+    fn conversation_sequence_overflow_returns_store_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("runtime.redb")).expect("store");
+        let txn = store.db.begin_write().expect("write txn");
+        {
+            let mut sequence = txn.open_table(CONVERSATION_SEQ).expect("sequence table");
+            sequence
+                .insert(CONVERSATION_SEQ_KEY, u64::MAX)
+                .expect("insert max counter");
+        }
+        txn.commit().expect("commit counter");
+        let error = store
+            .create_conversation(None, "overflow")
+            .expect_err("overflow rejected");
+        assert!(
+            matches!(error, StoreError::Invalid(message) if message == "conversation sequence exhausted")
         );
     }
 }

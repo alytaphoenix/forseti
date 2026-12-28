@@ -5,20 +5,52 @@ use iced::{
 
 use crate::{
     app::{
-        AgentField, FilePredicateKind, Forseti, GateParameterField, HttpHeaderField, Message,
-        PathField, PredicateKind, ScopeLimit, StageField, ToolField,
+        AgentField, DecisionOptionField, FilePredicateKind, Forseti, GateParameterField,
+        HttpHeaderField, Message, ModelTargetField, ModelTargetMode, PathField, PredicateKind,
+        ScopeLimit, StageField, ToolField,
     },
     model::{
-        EndTarget, FilePredicate, GithubPrAction, HttpMethod, JiraAction, LogicOperation, NodeKind,
-        Predicate, SectionId, SectionStatus, StartInput, StartInputKind, StartSource,
+        AgentDefinition, DecisionMode, DecisionProvider, EndTarget, FilePredicate, GithubPrAction,
+        HttpMethod, JiraAction, LogicOperation, MAX_DECISION_OPTIONS, ModelTargetTier,
+        ModelTargetTransport, NodeId, NodeKind, Predicate, SectionId, SectionStatus, StartInput,
+        StartInputKind, StartSource,
     },
     run::NodeStatus,
     ui::style,
 };
 
 pub fn view(app: &Forseti) -> Element<'_, Message> {
+    if let Some(edge) = app.active_tab().selected_edge {
+        let source = app
+            .active_tab()
+            .workflow
+            .node_title(edge.from)
+            .unwrap_or("Missing source")
+            .to_owned();
+        let target = app
+            .active_tab()
+            .workflow
+            .node_title(edge.to)
+            .unwrap_or("Missing target")
+            .to_owned();
+        return scrollable(
+            column![
+                style::section_title("Connection"),
+                card_edge_summary(source, target),
+                style::pill(
+                    "Disconnect",
+                    style::danger_button,
+                    (!app.run_active()).then_some(Message::DisconnectEdge(edge)),
+                ),
+            ]
+            .spacing(style::SPACE_MD),
+        )
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .into();
+    }
     if app.selected_node_value().is_none() {
-        if let Some(id) = app.selected_section {
+        if let Some(id) = app.active_tab().selected_section {
             return section_view(app, id);
         }
     }
@@ -33,9 +65,8 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
             .width(Length::Fill)
             .height(Length::Fill),
         )
-        .width(Length::Fixed(style::INSPECTOR_WIDTH))
+        .width(Length::Fill)
         .height(Length::Fill)
-        .style(style::panel_style)
         .into();
     };
     let id = node.id;
@@ -64,6 +95,26 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
 
     let mut configuration = column![].spacing(style::SPACE_MD).width(Length::Fill);
     match &node.kind {
+        NodeKind::WebhookTrigger(definition) => {
+            configuration =
+                configuration.push(input_row("Path", &definition.path, !active, move |value| {
+                    Message::SetStageField(id, StageField::WebhookPath, value)
+                }));
+            configuration =
+                configuration.push(crate::ui::field_error(app.field_error(id, "webhook_path")));
+            configuration = configuration.push(input_row(
+                "Token environment name",
+                &definition.token_env,
+                !active,
+                move |value| Message::SetStageField(id, StageField::WebhookTokenEnv, value),
+            ));
+            configuration = configuration.push(crate::ui::field_error(
+                app.field_error(id, "webhook_token_env"),
+            ));
+            configuration = configuration.push(hint(
+                "Listens on 127.0.0.1:8787. Send an authenticated POST with a bearer token from the named environment variable; each request starts one durable run with the body as text.",
+            ));
+        }
         NodeKind::Chat { text: chat } => {
             configuration = configuration.push(
                 text("Chat text is edited in the Input panel.")
@@ -143,35 +194,107 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         }
         NodeKind::Agent(agent) => {
             configuration = configuration.push(
-                row![
+                column![
                     style::field_label("Agent mode"),
+                    row![
+                        choice_pill(
+                            "Embedded",
+                            agent.mode == crate::model::AgentMode::Embedded,
+                            (!active).then_some(Message::SetAgentMode(
+                                id,
+                                crate::model::AgentMode::Embedded
+                            )),
+                        ),
+                        choice_pill(
+                            "External MCP",
+                            agent.mode == crate::model::AgentMode::External,
+                            (!active).then_some(Message::SetAgentMode(
+                                id,
+                                crate::model::AgentMode::External
+                            )),
+                        ),
+                        choice_pill(
+                            "Orchestrator",
+                            agent.mode == crate::model::AgentMode::Orchestrator,
+                            (!active).then_some(Message::SetAgentMode(
+                                id,
+                                crate::model::AgentMode::Orchestrator
+                            )),
+                        ),
+                    ]
+                    .spacing(style::SPACE_SM)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(style::SPACE_XS),
+            );
+            let can_route = agent.mode == crate::model::AgentMode::Embedded && agent.acp.is_none();
+            configuration = configuration.push(
+                row![
+                    style::field_label("Workflow route"),
                     choice_pill(
-                        "Embedded",
-                        agent.mode == crate::model::AgentMode::Embedded,
-                        (!active).then_some(Message::SetAgentMode(
-                            id,
-                            crate::model::AgentMode::Embedded
-                        )),
+                        "Off",
+                        !(agent.route.enabled && can_route),
+                        (!active).then_some(Message::SetAgentRouteEnabled(id, false)),
                     ),
                     choice_pill(
-                        "External MCP",
-                        agent.mode == crate::model::AgentMode::External,
-                        (!active).then_some(Message::SetAgentMode(
-                            id,
-                            crate::model::AgentMode::External
-                        )),
+                        "Enforced",
+                        agent.route.enabled && can_route,
+                        (!active && can_route).then_some(Message::SetAgentRouteEnabled(id, true)),
                     ),
                 ]
                 .spacing(style::SPACE_SM)
                 .align_y(Alignment::Center),
             );
+            if agent.route.enabled && can_route {
+                configuration = configuration.push(hint(
+                    "Routed graphs require embedded agents and data input/output edges.",
+                ));
+                configuration = configuration.push(
+                    row![
+                        style::field_label("Route policy"),
+                        choice_pill(
+                            "Efficient first",
+                            agent.route.strategy == crate::model::RouteStrategy::EfficientFirst,
+                            (!active).then_some(Message::SetAgentRouteStrategy(
+                                id,
+                                crate::model::RouteStrategy::EfficientFirst,
+                            )),
+                        ),
+                        choice_pill(
+                            "Efficient only",
+                            agent.route.strategy == crate::model::RouteStrategy::EfficientOnly,
+                            (!active).then_some(Message::SetAgentRouteStrategy(
+                                id,
+                                crate::model::RouteStrategy::EfficientOnly,
+                            )),
+                        ),
+                        choice_pill(
+                            "Capable only",
+                            agent.route.strategy == crate::model::RouteStrategy::CapableOnly,
+                            (!active).then_some(Message::SetAgentRouteStrategy(
+                                id,
+                                crate::model::RouteStrategy::CapableOnly,
+                            )),
+                        ),
+                    ]
+                    .spacing(style::SPACE_SM)
+                    .align_y(Alignment::Center),
+                );
+            }
             configuration = configuration.push(input_row(
                 "Agent ID",
                 &agent.agent_id,
-                !active && agent.mode == crate::model::AgentMode::External,
+                !active
+                    && matches!(
+                        agent.mode,
+                        crate::model::AgentMode::External | crate::model::AgentMode::Orchestrator
+                    ),
                 move |value| Message::SetAgentId(id, value),
             ));
-            if agent.mode == crate::model::AgentMode::External {
+            if matches!(
+                agent.mode,
+                crate::model::AgentMode::External | crate::model::AgentMode::Orchestrator
+            ) {
                 configuration = configuration.push(
                     row![
                         style::field_label("Start"),
@@ -207,6 +330,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 );
                 if matches!(agent.start, crate::model::StartPolicy::ScheduledAt(_)) {
                     let draft = app
+                        .active_tab()
                         .schedule_drafts
                         .get(&id)
                         .map(String::as_str)
@@ -252,30 +376,127 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                     .align_y(Alignment::Center),
                 );
             }
-            configuration = configuration.push(input_row(
-                "Base URL",
-                &agent.base_url,
-                !active,
-                move |value| Message::SetAgentField(id, AgentField::BaseUrl, value),
-            ));
-            configuration = configuration.push(input_row(
-                "API-key environment name",
-                &agent.api_key_env,
-                !active,
-                move |value| Message::SetAgentField(id, AgentField::ApiKeyEnv, value),
-            ));
-            configuration = configuration.push(input_row(
-                "Efficient model",
-                &agent.efficient_model,
-                !active,
-                move |value| Message::SetAgentField(id, AgentField::EfficientModel, value),
-            ));
-            configuration = configuration.push(input_row(
-                "Capable model",
-                &agent.capable_model,
-                !active,
-                move |value| Message::SetAgentField(id, AgentField::CapableModel, value),
-            ));
+            if agent.mode == crate::model::AgentMode::Embedded {
+                configuration = configuration.push(
+                    row![
+                        style::field_label("Transport"),
+                        choice_pill(
+                            "HTTP model",
+                            agent.acp.is_none(),
+                            (!active).then_some(Message::SetAgentAcpEnabled(id, false)),
+                        ),
+                        choice_pill(
+                            "ACP stdio",
+                            agent.acp.is_some(),
+                            (!active).then_some(Message::SetAgentAcpEnabled(id, true)),
+                        ),
+                    ]
+                    .spacing(style::SPACE_SM)
+                    .align_y(Alignment::Center),
+                );
+            }
+            if let Some(acp) = &agent.acp {
+                let args_text = app
+                    .active_tab()
+                    .inspector_drafts
+                    .get(&(id, "acp_args".to_owned()))
+                    .cloned()
+                    .unwrap_or_else(|| acp.args.join(" "));
+                let timeout_text = app
+                    .active_tab()
+                    .inspector_drafts
+                    .get(&(id, "acp_timeout".to_owned()))
+                    .cloned()
+                    .unwrap_or_else(|| acp.timeout_secs.to_string());
+                configuration = configuration.push(input_row(
+                    "ACP command",
+                    &acp.command,
+                    !active,
+                    move |value| Message::SetAgentField(id, AgentField::AcpCommand, value),
+                ));
+                configuration = configuration.push(input_row(
+                    "ACP arguments (space-separated)",
+                    &args_text,
+                    !active,
+                    move |value| Message::SetAgentField(id, AgentField::AcpArgs, value),
+                ));
+                configuration = configuration.push(
+                    row![
+                        style::field_label("Tool permissions"),
+                        choice_pill(
+                            "Require approval",
+                            !acp.auto_approve,
+                            (!active).then_some(Message::SetAgentAcpAutoApprove(id, false)),
+                        ),
+                        choice_pill(
+                            "Auto-approve",
+                            acp.auto_approve,
+                            (!active).then_some(Message::SetAgentAcpAutoApprove(id, true)),
+                        ),
+                    ]
+                    .spacing(style::SPACE_SM)
+                    .align_y(Alignment::Center),
+                );
+                configuration = configuration.push(input_row(
+                    "ACP timeout (seconds)",
+                    &timeout_text,
+                    !active,
+                    move |value| Message::SetAgentField(id, AgentField::AcpTimeout, value),
+                ));
+                configuration = configuration.push(
+                    row![
+                        choice_pill(
+                            "Apply Vali preset",
+                            false,
+                            (!active).then_some(Message::SetAgentAcpValiPreset(id)),
+                        ),
+                        choice_pill(
+                            "Apply Vibe preset",
+                            false,
+                            (!active).then_some(Message::SetAgentAcpVibePreset(id)),
+                        ),
+                    ]
+                    .spacing(style::SPACE_SM)
+                    .align_y(Alignment::Center),
+                );
+                configuration = configuration.push(hint(
+                    "Runs turns through the ACP subprocess over stdio. Presets launch `vali acp --bot <slug>` or Vibe's `vibe-acp` (Vibe auth comes from `vibe` login or MISTRAL_API_KEY).",
+                ));
+            } else {
+                configuration = configuration.push(input_row(
+                    "Base URL",
+                    &agent.base_url,
+                    !active,
+                    move |value| Message::SetAgentField(id, AgentField::BaseUrl, value),
+                ));
+                configuration = configuration.push(input_row(
+                    "API-key environment name",
+                    &agent.api_key_env,
+                    !active,
+                    move |value| Message::SetAgentField(id, AgentField::ApiKeyEnv, value),
+                ));
+                configuration = configuration.push(input_row(
+                    "Efficient model",
+                    &agent.efficient_model,
+                    !active,
+                    move |value| Message::SetAgentField(id, AgentField::EfficientModel, value),
+                ));
+                configuration = configuration.push(input_row(
+                    "Capable model",
+                    &agent.capable_model,
+                    !active,
+                    move |value| Message::SetAgentField(id, AgentField::CapableModel, value),
+                ));
+            }
+            if agent.mode == crate::model::AgentMode::Embedded {
+                configuration = configuration.push(hint(
+                    "Tier targets override the Default HTTP model for Switchyard routing (or Efficient/Capable-only strategy). ACP targets run a subprocess per call and return text only.",
+                ));
+                for tier in [ModelTargetTier::Efficient, ModelTargetTier::Capable] {
+                    configuration =
+                        configuration.push(model_target_tier_card(app, id, agent, tier, active));
+                }
+            }
             configuration = configuration.push(input_row(
                 "System prompt",
                 &agent.system_prompt,
@@ -382,6 +603,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
             );
             if matches!(group.start, crate::model::StartPolicy::ScheduledAt(_)) {
                 let draft = app
+                    .active_tab()
                     .schedule_drafts
                     .get(&id)
                     .map(String::as_str)
@@ -631,6 +853,8 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 !active,
                 move |value| Message::SetGateInstructions(id, value),
             ));
+            configuration =
+                configuration.push(crate::ui::field_error(app.field_error(id, "parameters")));
             configuration = configuration.push(style::section_title("questions"));
             for (index, parameter) in parameters.iter().enumerate() {
                 let name = style::field("Answer name", &parameter.name).width(Length::Fill);
@@ -698,6 +922,243 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 "Answers leave the gate on the Response port as a JSON object. A required answer must be non-blank before the gate can be approved.",
             ));
         }
+        NodeKind::Decision(definition) => {
+            let mut mode_buttons = row![].spacing(style::SPACE_SM);
+            for (label, mode) in [
+                ("Rules", DecisionMode::Rules),
+                ("Model", DecisionMode::Model),
+                ("Logic", DecisionMode::Logic),
+            ] {
+                mode_buttons = mode_buttons.push(choice_pill(
+                    label,
+                    definition.mode == mode,
+                    (!active).then_some(Message::SetDecisionMode(id, mode)),
+                ));
+            }
+            configuration = configuration.push(mode_buttons);
+            configuration =
+                configuration.push(crate::ui::field_error(app.field_error(id, "decision_mode")));
+            configuration = configuration.push(style::section_title("options"));
+            configuration = configuration.push(crate::ui::field_error(
+                app.field_error(id, "decision_options"),
+            ));
+            for (index, option) in definition.options.iter().enumerate() {
+                let option_key = format!("decision_option_{index}_id");
+                let remove = button(text("Remove").size(style::TEXT_SECONDARY))
+                    .padding([style::SPACE_XS, style::SPACE_MD])
+                    .style(style::ghost_button)
+                    .on_press_maybe(
+                        (!active && definition.options.len() > 2)
+                            .then_some(Message::RemoveDecisionOption(id, index)),
+                    );
+                configuration = configuration.push(
+                    container(
+                        column![
+                            row![
+                                input_row("Option id", &option.id, !active, move |value| {
+                                    Message::SetDecisionOption(
+                                        id,
+                                        index,
+                                        DecisionOptionField::Id,
+                                        value,
+                                    )
+                                },),
+                                remove,
+                            ]
+                            .spacing(style::SPACE_SM)
+                            .align_y(Alignment::Center),
+                            input_row("Description", &option.description, !active, move |value| {
+                                Message::SetDecisionOption(
+                                    id,
+                                    index,
+                                    DecisionOptionField::Description,
+                                    value,
+                                )
+                            },),
+                            crate::ui::field_error(app.field_error(id, &option_key)),
+                            hint(&format!("output port {}", index + 1)),
+                        ]
+                        .spacing(style::SPACE_XS + 2.0)
+                        .width(Length::Fill),
+                    )
+                    .padding(style::SPACE_MD)
+                    .width(Length::Fill)
+                    .style(style::card_style),
+                );
+            }
+            configuration = configuration.push(add_row_button(
+                "Add option",
+                Message::AddDecisionOption(id),
+                active
+                    || definition.mode == DecisionMode::Logic
+                    || definition.options.len() >= MAX_DECISION_OPTIONS,
+            ));
+            configuration = configuration.push(hint(
+                "Only the chosen branch emits. The Response port carries the choice as JSON.",
+            ));
+            if definition.mode == DecisionMode::Rules {
+                configuration = configuration.push(style::section_title("rules"));
+                configuration = configuration.push(crate::ui::field_error(
+                    app.field_error(id, "decision_rules"),
+                ));
+                for (index, rule) in definition.rules.iter().enumerate() {
+                    let current = PredicateKind::from_predicate(&rule.predicate);
+                    let mut kind_buttons = row![].spacing(style::SPACE_SM);
+                    for kind in [
+                        PredicateKind::Contains,
+                        PredicateKind::Equals,
+                        PredicateKind::Matches,
+                        PredicateKind::IsEmpty,
+                        PredicateKind::IsTrue,
+                    ] {
+                        kind_buttons = kind_buttons.push(choice_pill(
+                            kind.label(),
+                            kind == current,
+                            (!active).then_some(Message::SetDecisionRuleKind(id, index, kind)),
+                        ));
+                    }
+                    let mut card = column![kind_buttons]
+                        .spacing(style::SPACE_XS + 2.0)
+                        .width(Length::Fill);
+                    if let Predicate::Contains(pattern)
+                    | Predicate::Equals(pattern)
+                    | Predicate::Matches(pattern) = &rule.predicate
+                    {
+                        card = card.push(input_row("Pattern", pattern, !active, move |value| {
+                            Message::SetDecisionRulePattern(id, index, value)
+                        }));
+                    }
+                    let mut option_buttons = row![].spacing(style::SPACE_SM);
+                    for option in &definition.options {
+                        option_buttons = option_buttons.push(choice_pill(
+                            option.id.clone(),
+                            rule.option == option.id,
+                            (!active).then_some(Message::SetDecisionRuleOption(
+                                id,
+                                index,
+                                option.id.clone(),
+                            )),
+                        ));
+                    }
+                    card = card.push(option_buttons);
+                    card = card.push(
+                        row![
+                            button(text("Remove").size(style::TEXT_SECONDARY))
+                                .padding([style::SPACE_XS, style::SPACE_MD])
+                                .style(style::ghost_button)
+                                .on_press_maybe(
+                                    (!active).then_some(Message::RemoveDecisionRule(id, index)),
+                                )
+                        ]
+                        .spacing(style::SPACE_SM),
+                    );
+                    configuration = configuration.push(
+                        container(card)
+                            .padding(style::SPACE_MD)
+                            .width(Length::Fill)
+                            .style(style::card_style),
+                    );
+                }
+                configuration = configuration.push(add_row_button(
+                    "Add rule",
+                    Message::AddDecisionRule(id),
+                    active,
+                ));
+                let mut fallback_buttons = row![].spacing(style::SPACE_SM);
+                for option in &definition.options {
+                    fallback_buttons = fallback_buttons.push(choice_pill(
+                        option.id.clone(),
+                        definition.fallback == option.id,
+                        (!active).then_some(Message::SetDecisionFallback(id, option.id.clone())),
+                    ));
+                }
+                configuration = configuration.push(
+                    row![style::field_label("Fallback"), fallback_buttons]
+                        .spacing(style::SPACE_SM)
+                        .align_y(Alignment::Center),
+                );
+                configuration = configuration.push(crate::ui::field_error(
+                    app.field_error(id, "decision_fallback"),
+                ));
+                configuration = configuration.push(hint(
+                    "The first rule that matches any received value wins; otherwise the fallback option is taken.",
+                ));
+            } else if definition.mode == DecisionMode::Model {
+                let mut provider_buttons = row![].spacing(style::SPACE_SM);
+                for (label, provider) in [
+                    ("System One", DecisionProvider::SystemOne),
+                    ("Chat", DecisionProvider::Chat),
+                ] {
+                    provider_buttons = provider_buttons.push(choice_pill(
+                        label,
+                        definition.model.provider == provider,
+                        (!active).then_some(Message::SetDecisionProvider(id, provider)),
+                    ));
+                }
+                configuration = configuration.push(provider_buttons);
+                configuration = configuration.push(input_row(
+                    "Endpoint URL",
+                    &definition.model.endpoint,
+                    !active,
+                    move |value| Message::SetStageField(id, StageField::DecisionEndpoint, value),
+                ));
+                configuration = configuration.push(crate::ui::field_error(
+                    app.field_error(id, "decision_endpoint"),
+                ));
+                configuration = configuration.push(input_row(
+                    "API-key environment name",
+                    &definition.model.api_key_env,
+                    !active,
+                    move |value| Message::SetStageField(id, StageField::DecisionApiKeyEnv, value),
+                ));
+                configuration = configuration.push(crate::ui::field_error(
+                    app.field_error(id, "decision_api_key_env"),
+                ));
+                configuration = configuration.push(input_row(
+                    "Model",
+                    &definition.model.model,
+                    !active,
+                    move |value| Message::SetStageField(id, StageField::DecisionModel, value),
+                ));
+                configuration = configuration.push(crate::ui::field_error(
+                    app.field_error(id, "decision_model"),
+                ));
+                configuration = configuration.push(input_row(
+                    "Instructions",
+                    &definition.model.instructions,
+                    !active,
+                    move |value| {
+                        Message::SetStageField(id, StageField::DecisionInstructions, value)
+                    },
+                ));
+                configuration = configuration.push(crate::ui::field_error(
+                    app.field_error(id, "decision_instructions"),
+                ));
+                configuration = configuration.push(timeout_row(app, id, active));
+                configuration = configuration.push(hint(
+                    "The endpoint is used exactly as configured: the full System One URL, or the full chat completions URL. Leave the key name empty for an unauthenticated local endpoint.",
+                ));
+            } else {
+                configuration = configuration.push(style::section_title("operation"));
+                let mut operation_buttons = row![].spacing(style::SPACE_SM);
+                for (label, operation) in [
+                    ("And", LogicOperation::And),
+                    ("Or", LogicOperation::Or),
+                    ("Xor", LogicOperation::Xor),
+                    ("Not", LogicOperation::Not),
+                ] {
+                    operation_buttons = operation_buttons.push(choice_pill(
+                        label,
+                        definition.logic_operation == operation,
+                        (!active).then_some(Message::SetDecisionLogicOperation(id, operation)),
+                    ));
+                }
+                configuration = configuration.push(operation_buttons);
+                configuration = configuration.push(hint(
+                    "Boolean inputs are required. The first option is true; the second option is false.",
+                ));
+            }
+        }
         NodeKind::CodeStage(stage) => {
             configuration =
                 configuration.push(code_row("Program", &stage.program, !active, move |value| {
@@ -734,6 +1195,54 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
             configuration = configuration.push(timeout_row(app, id, active));
             configuration = configuration.push(hint(
                 "Received text is written to standard input. Exit status 0 routes Out and True; any other exit status routes False with the exit description.",
+            ));
+        }
+        NodeKind::Container(container) => {
+            configuration = configuration.push(input_row(
+                "Image",
+                &container.image,
+                !active,
+                move |value| Message::SetStageField(id, StageField::ContainerImage, value),
+            ));
+            configuration = configuration.push(crate::ui::field_error(
+                app.field_error(id, "container_image"),
+            ));
+            configuration = configuration.push(input_row(
+                "Command",
+                &container.command,
+                !active,
+                move |value| Message::SetStageField(id, StageField::ContainerCommand, value),
+            ));
+            configuration = configuration.push(crate::ui::field_error(
+                app.field_error(id, "container_command"),
+            ));
+            configuration = configuration.push(style::section_title("arguments"));
+            for (index, argument) in container.args.iter().enumerate() {
+                configuration = configuration.push(list_field(
+                    "Argument",
+                    argument,
+                    active,
+                    move |value| Message::SetContainerArg(id, index, value),
+                    Message::RemoveContainerArg(id, index),
+                ));
+            }
+            configuration = configuration.push(add_row_button(
+                "Add argument",
+                Message::AddContainerArg(id),
+                active,
+            ));
+            configuration = configuration.push(input_row(
+                "Workspace",
+                container.workspace.to_str().unwrap_or(""),
+                !active,
+                move |value| Message::SetStageField(id, StageField::ContainerWorkspace, value),
+            ));
+            configuration = configuration.push(crate::ui::field_error(
+                app.field_error(id, "container_workspace"),
+            ));
+            configuration = configuration.push(timeout_row(app, id, active));
+            configuration = configuration.push(hint(
+                "Runs rootless in a unique Lima instance with no network, a read-only root filesystem, dropped capabilities, resource limits, and only the workspace mounted. The instance is deleted afterward.",
             ));
         }
         NodeKind::FileRead { path, .. } => {
@@ -785,7 +1294,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 "Text predicates read at most the file limit above. A missing file routes False; an unreadable existing file fails the node.",
             ));
         }
-        NodeKind::HttpRequest(request) => {
+        NodeKind::HttpRequest(request) | NodeKind::RestOutput(request) => {
             let mut methods = row![style::field_label("Method")]
                 .spacing(style::SPACE_SM)
                 .align_y(Alignment::Center);
@@ -809,7 +1318,10 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 !active,
                 move |value| Message::SetStageField(id, StageField::Url, value),
             ));
+            configuration = configuration.push(crate::ui::field_error(app.field_error(id, "url")));
             configuration = configuration.push(style::section_title("headers"));
+            configuration =
+                configuration.push(crate::ui::field_error(app.field_error(id, "headers")));
             for (index, header) in request.headers.iter().enumerate() {
                 configuration =
                     configuration.push(header_card(id, active, index, &header.name, &header.value));
@@ -824,9 +1336,12 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                     Message::SetStageField(id, StageField::Body, value)
                 }));
             configuration = configuration.push(timeout_row(app, id, active));
-            configuration = configuration.push(hint(
-                "Received text is the request body when input is present, otherwise the configured body is sent. 2xx routes Out and True; any other status routes False with the response body.",
-            ));
+            let hint_text = if matches!(&node.kind, NodeKind::RestOutput(_)) {
+                "Received text is the request body when input is present, otherwise the configured body is sent. The request is sent without reading the response body; HTTP status is recorded in diagnostics with no response or routes."
+            } else {
+                "Received text is the request body when input is present, otherwise the configured body is sent. 2xx routes Out and True; any other status routes False with the response body."
+            };
+            configuration = configuration.push(hint(hint_text));
         }
         NodeKind::JsonExtract { pointer } => {
             configuration =
@@ -1131,22 +1646,31 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         }
     }
 
-    configuration = configuration.push(
-        button(text("Save to library").size(style::TEXT_BODY))
-            .width(Length::Fill)
-            .padding(style::BUTTON_PADDING)
-            .style(style::secondary_button)
-            .on_press_maybe(
-                (!active && !app.library_read_only).then_some(Message::OpenSaveTemplate),
-            ),
-    );
+    let actions = row![
+        style::compact_pill(
+            "Duplicate",
+            style::secondary_button,
+            (!active).then_some(Message::DuplicateSelected),
+        ),
+        style::compact_pill(
+            "Save to library",
+            style::secondary_button,
+            (!active && !app.library_read_only).then_some(Message::OpenSaveTemplate),
+        ),
+        style::compact_pill(
+            "Delete…",
+            style::danger_button,
+            (!active).then_some(Message::CanvasDeleteSelected),
+        ),
+    ]
+    .spacing(style::SPACE_XS);
 
-    let mut body = column![header, section("configuration", configuration)]
+    let mut body = column![header, actions, section("configuration", configuration)]
         .spacing(style::SPACE_LG)
         .width(Length::Fill);
 
     let mut connections = column![].spacing(style::SPACE_SM).width(Length::Fill);
-    let incident = app.workflow.incident_edges(id);
+    let incident = app.active_tab().workflow.incident_edges(id);
     if incident.is_empty() {
         connections = connections.push(
             text("No connections yet")
@@ -1156,9 +1680,12 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     }
     for (edge, direction) in incident {
         let other = if edge.from == id {
-            app.workflow.node_title(edge.to).unwrap_or("?")
+            app.active_tab().workflow.node_title(edge.to).unwrap_or("?")
         } else {
-            app.workflow.node_title(edge.from).unwrap_or("?")
+            app.active_tab()
+                .workflow
+                .node_title(edge.from)
+                .unwrap_or("?")
         };
         connections = connections.push(
             container(
@@ -1259,15 +1786,24 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         body = body.push(section("latest run", latest));
     }
 
-    container(
-        scrollable(body.padding(style::SPACE_LG))
-            .direction(style::scrollable_direction())
-            .style(style::scrollable_style),
+    scrollable(body)
+        .direction(style::scrollable_direction())
+        .style(style::scrollable_style)
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .into()
+}
+
+fn card_edge_summary(source: String, target: String) -> Element<'static, Message> {
+    crate::ui::card(
+        column![
+            style::field_label("Source"),
+            text(source).size(style::TEXT_BODY).color(style::TEXT),
+            style::field_label("Target"),
+            text(target).size(style::TEXT_BODY).color(style::TEXT),
+        ]
+        .spacing(style::SPACE_XS),
     )
-    .width(Length::Fixed(style::INSPECTOR_WIDTH))
-    .height(Length::Fill)
-    .style(style::panel_style)
-    .into()
 }
 
 fn section<'a>(title: &str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -1330,7 +1866,7 @@ fn start_input_row(
 /// A section is an execution unit, so the inspector shows what it holds and
 /// where it sits in the order of frames, not per-edge wiring.
 fn section_view(app: &Forseti, id: SectionId) -> Element<'_, Message> {
-    let Some(frame) = app.workflow.sections.get(&id) else {
+    let Some(frame) = app.active_tab().workflow.sections.get(&id) else {
         return container(
             container(style::empty_state(
                 "Select a section",
@@ -1341,21 +1877,22 @@ fn section_view(app: &Forseti, id: SectionId) -> Element<'_, Message> {
             .width(Length::Fill)
             .height(Length::Fill),
         )
-        .width(Length::Fixed(style::INSPECTOR_WIDTH))
+        .width(Length::Fill)
         .height(Length::Fill)
-        .style(style::panel_style)
         .into();
     };
     let active = app.run_active();
-    let members = app.workflow.section_members(id);
+    let members = app.active_tab().workflow.section_members(id);
     let upstream = app
+        .active_tab()
         .workflow
         .upstream_sections(id)
         .into_iter()
-        .filter_map(|section| app.workflow.sections.get(&section))
+        .filter_map(|section| app.active_tab().workflow.sections.get(&section))
         .map(|section| section.name.clone())
         .collect::<Vec<_>>();
     let status = app
+        .active_tab()
         .runner
         .as_ref()
         .map(|runner| runner.section_status(id))
@@ -1394,7 +1931,7 @@ fn section_view(app: &Forseti, id: SectionId) -> Element<'_, Message> {
         );
     }
     for member in members {
-        let Some(node) = app.workflow.nodes.get(&member) else {
+        let Some(node) = app.active_tab().workflow.nodes.get(&member) else {
             continue;
         };
         member_list = member_list.push(
@@ -1443,23 +1980,20 @@ fn section_view(app: &Forseti, id: SectionId) -> Element<'_, Message> {
             .color(style::TEXT_DIM),
     );
 
-    container(
-        scrollable(body)
-            .height(Length::Fill)
-            .style(style::scrollable_style),
-    )
-    .width(Length::Fixed(style::INSPECTOR_WIDTH))
-    .height(Length::Fill)
-    .style(style::panel_style)
-    .into()
+    scrollable(body)
+        .direction(style::scrollable_direction())
+        .style(style::scrollable_style)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn choice_pill(
-    label: &'static str,
+    label: impl Into<String>,
     selected: bool,
     on_press: Option<Message>,
 ) -> Element<'static, Message> {
-    button(text(label).size(style::TEXT_SECONDARY))
+    button(text(label.into()).size(style::TEXT_SECONDARY))
         .padding([style::SPACE_XS, style::SPACE_MD])
         .style(if selected {
             style::selected_tab
@@ -1486,6 +2020,143 @@ fn hint<'a>(message: &str) -> Element<'a, Message> {
         .size(style::TEXT_SECONDARY)
         .color(style::TEXT_DIM)
         .width(Length::Fill)
+        .into()
+}
+
+fn model_target_tier_card<'a>(
+    app: &'a Forseti,
+    id: NodeId,
+    agent: &'a AgentDefinition,
+    tier: ModelTargetTier,
+    active: bool,
+) -> Element<'a, Message> {
+    let target = agent.model_target(tier);
+    let tier_label = match tier {
+        ModelTargetTier::Efficient => "Efficient tier target",
+        ModelTargetTier::Capable => "Capable tier target",
+    };
+    let is_http = matches!(
+        target.map(|target| &target.transport),
+        Some(ModelTargetTransport::Http { .. })
+    );
+    let is_acp = matches!(
+        target.map(|target| &target.transport),
+        Some(ModelTargetTransport::Acp { .. })
+    );
+    let pills = row![
+        choice_pill(
+            "Default",
+            target.is_none(),
+            (!active).then_some(Message::SetModelTargetMode(
+                id,
+                tier,
+                ModelTargetMode::Default,
+            )),
+        ),
+        choice_pill(
+            "HTTP",
+            is_http,
+            (!active).then_some(Message::SetModelTargetMode(id, tier, ModelTargetMode::Http)),
+        ),
+        choice_pill(
+            "ACP",
+            is_acp,
+            (!active).then_some(Message::SetModelTargetMode(id, tier, ModelTargetMode::Acp)),
+        ),
+    ]
+    .spacing(style::SPACE_SM);
+
+    let mut body = column![style::field_label(tier_label), pills]
+        .spacing(style::SPACE_XS + 2.0)
+        .width(Length::Fill);
+    if let Some(target) = target {
+        body = body.push(input_row(
+            "Target model ID",
+            &target.model_id,
+            !active,
+            move |value| Message::SetModelTargetField(id, tier, ModelTargetField::ModelId, value),
+        ));
+        match &target.transport {
+            ModelTargetTransport::Http {
+                base_url,
+                api_key_env,
+            } => {
+                body = body
+                    .push(input_row(
+                        "Target base URL",
+                        base_url,
+                        !active,
+                        move |value| {
+                            Message::SetModelTargetField(
+                                id,
+                                tier,
+                                ModelTargetField::HttpBaseUrl,
+                                value,
+                            )
+                        },
+                    ))
+                    .push(input_row(
+                        "Target API-key env (blank = none)",
+                        api_key_env,
+                        !active,
+                        move |value| {
+                            Message::SetModelTargetField(
+                                id,
+                                tier,
+                                ModelTargetField::HttpApiKeyEnv,
+                                value,
+                            )
+                        },
+                    ));
+            }
+            ModelTargetTransport::Acp { config } => {
+                let args_text = app
+                    .active_tab()
+                    .inspector_drafts
+                    .get(&(id, format!("model_target_args_{}", tier.key())))
+                    .cloned()
+                    .unwrap_or_else(|| config.args.join(" "));
+                let timeout_text = app
+                    .active_tab()
+                    .inspector_drafts
+                    .get(&(id, format!("model_target_timeout_{}", tier.key())))
+                    .cloned()
+                    .unwrap_or_else(|| config.timeout_secs.to_string());
+                body = body
+                    .push(input_row("Target ACP command", &config.command, !active, move |value| {
+                        Message::SetModelTargetField(id, tier, ModelTargetField::AcpCommand, value)
+                    }))
+                    .push(input_row(
+                        "Target ACP arguments (space-separated)",
+                        &args_text,
+                        !active,
+                        move |value| {
+                            Message::SetModelTargetField(id, tier, ModelTargetField::AcpArgs, value)
+                        },
+                    ))
+                    .push(input_row(
+                        "Target ACP timeout (seconds)",
+                        &timeout_text,
+                        !active,
+                        move |value| {
+                            Message::SetModelTargetField(
+                                id,
+                                tier,
+                                ModelTargetField::AcpTimeout,
+                                value,
+                            )
+                        },
+                    ))
+                    .push(hint(
+                        "ACP targets return final text to Switchyard and never emit OpenAI tool calls. Auth uses the subprocess environment (e.g. vibe login or MISTRAL_API_KEY).",
+                    ));
+            }
+        }
+    }
+    container(body)
+        .padding(style::SPACE_MD)
+        .width(Length::Fill)
+        .style(style::card_style)
         .into()
 }
 
@@ -1629,7 +2300,7 @@ fn diagnostic_line<'a>(diagnostic: &'a str, status: NodeStatus) -> Element<'a, M
 
 fn input_row<'a>(
     label: &'a str,
-    value: &'a str,
+    value: &str,
     enabled: bool,
     on_input: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {

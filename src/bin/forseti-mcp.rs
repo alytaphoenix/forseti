@@ -1,9 +1,9 @@
 use std::{path::PathBuf, process::ExitCode};
 
-use forseti::{external::ExternalRuntime, mcp::BrokerMcp, model::RunId, store::Store};
+use forseti::{external::ExternalRuntime, mcp::BrokerMcp, plugin::McpSession, store::Store};
 use rmcp::{ServiceExt, transport::io::stdio};
 
-const USAGE: &str = "Usage: forseti-mcp --database <PATH> --run-id <UUID> --agent-id <ID>";
+const USAGE: &str = "Usage: forseti-mcp --database <PATH> --run-id <UUID> --agent-id <ID>\n\nFlags override the environment variables FORSETI_DATABASE, FORSETI_RUN_ID, and FORSETI_AGENT_ID.";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -33,15 +33,12 @@ async fn run() -> Result<(), String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    let database = database.ok_or_else(|| format!("missing --database\n{USAGE}"))?;
-    let run_id = run_id.ok_or_else(|| format!("missing --run-id\n{USAGE}"))?;
-    let agent_id = agent_id.ok_or_else(|| format!("missing --agent-id\n{USAGE}"))?;
-    let run_id = uuid::Uuid::parse_str(&run_id)
-        .map(RunId)
-        .map_err(|error| format!("invalid run id: {error}"))?;
-    if agent_id.trim().is_empty() {
-        return Err("agent id must not be empty".into());
-    }
+    let McpSession {
+        database,
+        run_id,
+        agent_id,
+    } = McpSession::resolve(database, run_id, agent_id)
+        .map_err(|error| format!("{error}\n{USAGE}"))?;
     let store = Store::open(&database).map_err(|error| error.to_string())?;
     let server = BrokerMcp::new(store.clone(), run_id, agent_id)?;
     let run = store.load_run(run_id).map_err(|error| error.to_string())?;

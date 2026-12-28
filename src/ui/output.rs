@@ -11,6 +11,7 @@ use crate::{
 
 pub fn view(app: &Forseti) -> Element<'_, Message> {
     let mut outputs = app
+        .active_tab()
         .workflow
         .nodes
         .values()
@@ -21,13 +22,18 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                     | NodeKind::CodeOutput { .. }
                     | NodeKind::ImageOutput
                     | NodeKind::MediaOutput
+                    | NodeKind::RestOutput(_)
                     | NodeKind::End(_)
             )
         })
         .collect::<Vec<_>>();
     // Tabs follow the order the runner visits blocks, so the results of one
     // section are read together.
-    let order = app.workflow.section_aware_order().unwrap_or_default();
+    let order = app
+        .active_tab()
+        .workflow
+        .section_aware_order()
+        .unwrap_or_default();
     outputs.sort_by_key(|node| {
         (
             order
@@ -38,10 +44,11 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         )
     });
     let selected = app
+        .active_tab()
         .output_selected
         .filter(|id| outputs.iter().any(|node| node.id == *id))
         .or_else(|| outputs.first().map(|node| node.id));
-    let node = selected.and_then(|id| app.workflow.nodes.get(&id));
+    let node = selected.and_then(|id| app.active_tab().workflow.nodes.get(&id));
     let run = selected.and_then(|id| app.node_run(id));
 
     let mut actions = row![].spacing(style::SPACE_SM).align_y(Alignment::Center);
@@ -53,10 +60,14 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 Some(Message::SaveOutput(id)),
             ));
         }
-        let copyable = node.is_some_and(|node| {
-            !matches!(node.kind, NodeKind::ImageOutput | NodeKind::MediaOutput)
-        });
-        if copyable {
+        let copy_text = output_copy_text(app, id);
+        if copy_text.trim().is_empty() {
+            actions = actions.push(
+                text("Nothing textual to copy")
+                    .size(style::TEXT_OVERLINE)
+                    .color(style::TEXT_DIM),
+            );
+        } else {
             actions = actions.push(style::pill(
                 "Copy",
                 style::ghost_button,
@@ -80,11 +91,23 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     ]
     .spacing(style::SPACE_LG)
     .width(Length::Fill);
+    if let Some(notice) = &app.active_tab().action_notice {
+        content = content.push(
+            text(notice.clone())
+                .size(style::TEXT_SECONDARY)
+                .color(style::SUCCESS),
+        );
+    }
 
     if outputs.is_empty() {
-        content = content.push(style::empty_state(
+        content = content.push(style::actionable_empty_state(
             "No output nodes",
             "Add an output node to inspect the results of a run.",
+            vec![style::pill(
+                "Browse output blocks",
+                style::secondary_button,
+                Some(Message::OpenLibraryCategory(Some("Output".to_owned()))),
+            )],
         ));
         return panel(content);
     }
@@ -93,12 +116,13 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     let mut group: Option<SectionId> = None;
     let mut grouped = false;
     for node in &outputs {
-        let section = app.workflow.section_of(node.id);
+        let section = app.active_tab().workflow.section_of(node.id);
         if !grouped || section != group {
             grouped = true;
             group = section;
-            if let Some(frame) = section.and_then(|id| app.workflow.sections.get(&id)) {
-                let label = match app.runner.as_ref() {
+            if let Some(frame) = section.and_then(|id| app.active_tab().workflow.sections.get(&id))
+            {
+                let label = match app.active_tab().runner.as_ref() {
                     Some(runner) => format!(
                         "{} · {}",
                         frame.name,
@@ -141,9 +165,18 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         return panel(content);
     };
     let Some(run) = run else {
-        content = content.push(style::empty_state(
+        content = content.push(style::actionable_empty_state(
             "No results yet",
             "Run the workflow to see this output.",
+            if app.run_active() {
+                Vec::new()
+            } else {
+                vec![style::pill(
+                    "Run workflow",
+                    style::primary_button,
+                    Some(Message::StartRun),
+                )]
+            },
         ));
         return panel(content);
     };
@@ -175,7 +208,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
             );
         }
         NodeKind::CodeOutput { language } => {
-            if let Some(editor) = app.output_contents.get(&node.id) {
+            if let Some(editor) = app.active_tab().output_contents.get(&node.id) {
                 result = result.push(
                     text_editor(editor)
                         .padding(style::EDITOR_PADDING)
@@ -261,14 +294,24 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     panel(content)
 }
 
+pub fn output_copy_text(app: &Forseti, id: crate::model::NodeId) -> String {
+    app.node_run(id)
+        .map(|run| {
+            run.received
+                .iter()
+                .filter(|received| received.value.is_textual())
+                .map(|received| received.value.text_preview())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
 fn panel(content: iced::widget::Column<'_, Message>) -> Element<'_, Message> {
-    container(
-        scrollable(content.padding(style::SPACE_LG))
-            .direction(style::scrollable_direction())
-            .style(style::scrollable_style),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(style::panel_style)
-    .into()
+    scrollable(content)
+        .direction(style::scrollable_direction())
+        .style(style::scrollable_style)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }

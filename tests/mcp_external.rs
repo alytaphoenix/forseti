@@ -69,6 +69,67 @@ fn external_workflow() -> Workflow {
     workflow
 }
 
+fn orchestrator_workflow() -> Workflow {
+    let mut workflow = Workflow::default();
+    workflow.policy = WorkflowPolicy {
+        default_effect: DefaultEffect::Allow,
+        ..WorkflowPolicy::default()
+    };
+    let chat = workflow.add_node(
+        NodeKind::Chat {
+            text: "hello coordinator".into(),
+        },
+        Point::default(),
+        None,
+    );
+    let tool_node = workflow.add_node(NodeKind::Tool(tool()), Point { x: 0.0, y: 100.0 }, None);
+    let coordinator = workflow.add_node(
+        NodeKind::Agent(AgentDefinition {
+            agent_id: "orchestrator".into(),
+            mode: AgentMode::Orchestrator,
+            system_prompt: "coordinate".into(),
+            reviews: ReviewRequirements::default(),
+            ..AgentDefinition::default()
+        }),
+        Point { x: 200.0, y: 0.0 },
+        None,
+    );
+    let worker = workflow.add_node(
+        NodeKind::Agent(AgentDefinition {
+            agent_id: "researcher".into(),
+            mode: AgentMode::External,
+            system_prompt: "research".into(),
+            reviews: ReviewRequirements::default(),
+            ..AgentDefinition::default()
+        }),
+        Point { x: 200.0, y: 160.0 },
+        None,
+    );
+    let output = workflow.add_node(NodeKind::TextOutput, Point { x: 400.0, y: 0.0 }, None);
+    workflow
+        .connect(chat, PortId::Out, coordinator, PortId::In)
+        .unwrap();
+    workflow
+        .connect(coordinator, PortId::Out, output, PortId::In)
+        .unwrap();
+    workflow
+        .connect(tool_node, PortId::Tools, worker, PortId::Tools)
+        .unwrap();
+    workflow
+}
+
+fn mcp_env_command(
+    database: &std::path::Path,
+    run_id: RunId,
+    agent_id: &str,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forseti-mcp"));
+    command.env("FORSETI_DATABASE", database);
+    command.env("FORSETI_RUN_ID", run_id.0.to_string());
+    command.env("FORSETI_AGENT_ID", agent_id);
+    command
+}
+
 async fn start_runtime(
     workflow: Workflow,
     dir: &std::path::Path,
@@ -163,6 +224,188 @@ async fn external_agent_tool_call_completes_graph() {
     let calls = store.list_calls(run_id).unwrap();
     assert_eq!(calls[0].status, CallStatus::Succeeded);
     runtime.recover(run_id).unwrap();
+}
+
+#[tokio::test]
+async fn orchestrator_discovers_workers_and_controls_delegation_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, run_id, _runtime) = start_runtime(orchestrator_workflow(), dir.path()).await;
+    let database = store.path().to_path_buf();
+    let exact_text = "researcher completed the task";
+    let flow = async {
+        let mut coordinator =
+            ForsetiClient::spawn(mcp_env_command(&database, run_id, "orchestrator"))
+                .await
+                .unwrap();
+        let tools = coordinator.list_tools().await.unwrap();
+        assert!(
+            tools
+                .tools
+                .iter()
+                .any(|tool| tool.name == "forseti_orchestrator_workers"),
+            "coordinator must see the worker discovery tool"
+        );
+        let discovery = coordinator
+            .call_tool("forseti_orchestrator_workers", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_ne!(discovery.is_error, Some(true), "{discovery:?}");
+        assert_eq!(
+            discovery
+                .structured_content
+                .expect("worker discovery payload"),
+            serde_json::json!({
+                "workers": [{
+                    "agent_id": "researcher",
+                    "instructions": "research",
+                    "tools": ["echo"]
+                }]
+            })
+        );
+
+        let current = coordinator.current_tasks().await.unwrap();
+        let coordinator_task = current.structured_content.expect("coordinator tasks")["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["agent_id"] == "orchestrator" && task["stage"] == "active")
+            .cloned()
+            .expect("active coordinator task");
+        let coordinator_task_id = coordinator_task["task_id"]
+            .as_str()
+            .unwrap()
+            .parse::<uuid::Uuid>()
+            .unwrap();
+
+        let self_delegate = coordinator
+            .delegate(
+                Some(coordinator_task_id),
+                serde_json::json!({
+                    "title": "self",
+                    "instructions": "must fail",
+                    "agent_ids": ["orchestrator"],
+                    "flow": "parallel"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(self_delegate.is_error, Some(true), "{self_delegate:?}");
+        let self_error = self_delegate
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
+            .collect::<String>();
+        assert!(
+            self_error.contains("orchestrator cannot be a delegation worker"),
+            "{self_error}"
+        );
+
+        let delegated = coordinator
+            .delegate(
+                Some(coordinator_task_id),
+                serde_json::json!({
+                    "title": "research",
+                    "instructions": "Find the answer",
+                    "agent_ids": ["researcher"],
+                    "flow": "parallel"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(delegated.is_error, Some(true), "{delegated:?}");
+        let group_id = delegated.structured_content.expect("delegation result")["group_id"]
+            .as_str()
+            .unwrap()
+            .parse::<uuid::Uuid>()
+            .unwrap();
+
+        let mut worker = ForsetiClient::spawn(mcp_env_command(&database, run_id, "researcher"))
+            .await
+            .unwrap();
+        let worker_tools = worker.list_tools().await.unwrap();
+        assert!(
+            !worker_tools
+                .tools
+                .iter()
+                .any(|tool| tool.name == "forseti_orchestrator_workers"),
+            "workers must not see coordinator discovery"
+        );
+        assert!(worker_tools.tools.iter().any(|tool| tool.name == "echo"));
+        let forbidden = worker
+            .call_tool(
+                "forseti_delegate",
+                serde_json::json!({
+                    "parent_task_id": coordinator_task_id,
+                    "title": "worker delegation",
+                    "instructions": "must fail",
+                    "agent_ids": ["researcher"],
+                    "flow": "parallel"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.is_error, Some(true));
+        let forbidden_text = forbidden
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.as_str()))
+            .collect::<String>();
+        assert_eq!(
+            forbidden_text,
+            "only the orchestrator may control delegation"
+        );
+
+        let worker_tasks = worker.current_tasks().await.unwrap();
+        let worker_task = worker_tasks.structured_content.expect("worker tasks")["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["agent_id"] == "researcher" && task["stage"] == "active")
+            .cloned()
+            .expect("active worker task");
+        let worker_task_id = worker_task["task_id"]
+            .as_str()
+            .unwrap()
+            .parse::<uuid::Uuid>()
+            .unwrap();
+        let completed = worker.complete(worker_task_id, exact_text).await.unwrap();
+        assert_ne!(completed.is_error, Some(true), "{completed:?}");
+        worker.close().await.unwrap();
+
+        let collected = coordinator
+            .collect_tasks(coordinator_task_id, group_id, true)
+            .await
+            .unwrap();
+        assert_ne!(collected.is_error, Some(true), "{collected:?}");
+        let collection = collected.structured_content.expect("collection result");
+        assert_eq!(
+            collection["members"][0]["result"]["Ok"],
+            serde_json::json!(exact_text)
+        );
+        let collected_text = collection["members"][0]["result"]["Ok"].as_str().unwrap();
+        let finished = coordinator
+            .complete(coordinator_task_id, collected_text)
+            .await
+            .unwrap();
+        assert_ne!(finished.is_error, Some(true), "{finished:?}");
+        coordinator.close().await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), flow)
+        .await
+        .expect("orchestrator MCP flow timed out");
+    let run = store.load_run(run_id).unwrap();
+    assert_eq!(run.lifecycle, forseti::store::RunLifecycle::Completed);
+    let output = run
+        .workflow
+        .nodes
+        .values()
+        .find(|node| matches!(node.kind, NodeKind::TextOutput))
+        .unwrap();
+    let runner = run.external_runner.as_ref().unwrap();
+    let received = runner.node_run(output.id).unwrap().received[0]
+        .value
+        .clone();
+    assert!(matches!(received.as_ref(), forseti::model::Value::Text(text) if text == exact_text));
 }
 
 #[tokio::test]

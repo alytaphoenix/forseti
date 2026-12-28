@@ -6,7 +6,7 @@ use iced::{
 use crate::{
     app::{BrowseKind, Forseti, Message, PathField, ScopeLimit},
     conversation::ConversationRecord,
-    model::{NodeKind, StartDefinition, StartInputKind, Value},
+    model::{NodeKind, RunId, StartDefinition, StartInputKind, Value},
     run::PendingHuman,
     ui::style,
 };
@@ -14,6 +14,7 @@ use crate::{
 pub fn view(app: &Forseti) -> Element<'_, Message> {
     let active = app.run_active();
     let count = app
+        .active_tab()
         .workflow
         .nodes
         .values()
@@ -43,21 +44,29 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     .spacing(style::SPACE_LG)
     .width(Length::Fill);
 
-    if let Some(pending) = app.visible_pending_human() {
-        content = content.push(human_gate(app, pending.1));
+    if let Some((run_id, pending)) = app.visible_pending_human() {
+        content = content.push(human_gate(app, run_id, pending));
     }
     if let Some(start) = app.chat_start() {
-        content = content.push(conversation(app, app.conversation.as_ref(), &start));
+        content = content.push(conversation(
+            app,
+            app.active_tab().conversation.as_ref(),
+            &start,
+        ));
     }
-    for approval in &app.runtime_approvals {
-        content = content.push(tool_approval(approval, app.selected_is_attached()));
+    for approval in &app.active_tab().runtime_approvals {
+        content = content.push(tool_approval(
+            approval,
+            app.selected_is_owned() && app.active_tab().approval_in_flight.is_none(),
+            app.active_tab().approval_in_flight == Some(approval.approval.id),
+        ));
     }
 
     let mut cards = column![].spacing(style::SPACE_LG).width(Length::Fill);
-    for node in app.workflow.nodes.values() {
+    for node in app.active_tab().workflow.nodes.values() {
         match &node.kind {
             NodeKind::Chat { .. } => {
-                if let Some(editor) = app.chat_contents.get(&node.id) {
+                if let Some(editor) = app.active_tab().chat_contents.get(&node.id) {
                     let editor = text_editor(editor)
                         .padding(style::EDITOR_PADDING)
                         .size(style::TEXT_BODY)
@@ -190,27 +199,33 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
 
     if count == 0 {
         if app.visible_pending_human().is_none() {
-            content = content.push(style::empty_state(
+            content = content.push(style::actionable_empty_state(
                 "No inputs yet",
-                "Add an input node from Favorites to provide values for a run.",
+                "Add an input node to provide values for a run.",
+                vec![style::pill(
+                    "Browse input blocks",
+                    style::secondary_button,
+                    Some(Message::OpenLibraryCategory(Some("Input".to_owned()))),
+                )],
             ));
         }
     } else {
         content = content.push(cards);
     }
 
-    container(
-        scrollable(content.padding(style::SPACE_LG))
-            .direction(style::scrollable_direction())
-            .style(style::scrollable_style),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(style::panel_style)
-    .into()
+    scrollable(content)
+        .direction(style::scrollable_direction())
+        .style(style::scrollable_style)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
-fn human_gate<'a>(app: &'a Forseti, pending: &'a PendingHuman) -> Element<'a, Message> {
+fn human_gate<'a>(
+    app: &'a Forseti,
+    run_id: RunId,
+    pending: &'a PendingHuman,
+) -> Element<'a, Message> {
     let mut incoming = row![].spacing(style::SPACE_SM).width(Length::Fill);
     for value in &pending.values {
         match value.value.as_ref() {
@@ -248,39 +263,21 @@ fn human_gate<'a>(app: &'a Forseti, pending: &'a PendingHuman) -> Element<'a, Me
         }
     }
 
-    let header = row![
-        column![
-            text(format!("Human gate: {}", pending.title))
-                .size(style::TEXT_BODY)
-                .font(style::semibold())
-                .color(style::WARNING),
-            text(if pending.instructions.is_empty() {
-                "Approve or reject this run.".to_owned()
-            } else {
-                pending.instructions.clone()
-            })
-            .size(style::TEXT_SECONDARY)
-            .color(style::TEXT_MUTED),
-        ]
-        .spacing(style::SPACE_XS)
-        .width(Length::Fill),
-        row![
-            style::pill(
-                "Approve",
-                style::primary_button,
-                Some(Message::HumanDecision(true))
-            ),
-            style::pill(
-                "Reject",
-                style::danger_button,
-                Some(Message::HumanDecision(false))
-            ),
-        ]
-        .spacing(style::SPACE_SM)
-        .align_y(Alignment::Center),
+    let submitting = app.active_tab().human_decision_in_flight == Some((run_id, pending.node_id));
+    let header = column![
+        text(format!("Human gate: {}", pending.title))
+            .size(style::TEXT_BODY)
+            .font(style::semibold())
+            .color(style::WARNING),
+        text(if pending.instructions.is_empty() {
+            "Approve or reject this run.".to_owned()
+        } else {
+            pending.instructions.clone()
+        })
+        .size(style::TEXT_SECONDARY)
+        .color(style::TEXT_MUTED),
     ]
-    .spacing(style::SPACE_MD)
-    .align_y(Alignment::Center)
+    .spacing(style::SPACE_XS)
     .width(Length::Fill);
 
     let mut answers = column![].spacing(style::SPACE_SM).width(Length::Fill);
@@ -292,10 +289,12 @@ fn human_gate<'a>(app: &'a Forseti, pending: &'a PendingHuman) -> Element<'a, Me
                 .color(style::TEXT_MUTED),
         );
     }
+    let mut missing_required = false;
     for parameter in &pending.parameters {
         let draft = app
+            .active_tab()
             .human_answers
-            .get(&pending.node_id)
+            .get(&(run_id, pending.node_id))
             .and_then(|drafts| drafts.get(&parameter.name))
             .cloned()
             .unwrap_or_default();
@@ -306,24 +305,54 @@ fn human_gate<'a>(app: &'a Forseti, pending: &'a PendingHuman) -> Element<'a, Me
         } else {
             parameter.prompt.clone()
         };
-        answers = answers.push(
-            column![
-                text(prompt)
+        let mut field = column![
+            text(prompt)
+                .size(style::TEXT_OVERLINE)
+                .color(style::TEXT_MUTED),
+            style::field(&parameter.name, &draft)
+                .width(Length::Fill)
+                .on_input(move |value| {
+                    Message::SetHumanAnswer(pending.node_id, parameter.name.clone(), value)
+                }),
+        ]
+        .spacing(2)
+        .width(Length::Fill);
+        if parameter.required && draft.trim().is_empty() {
+            missing_required = true;
+            field = field.push(
+                text("Required before approval")
                     .size(style::TEXT_OVERLINE)
-                    .color(style::TEXT_MUTED),
-                style::field(&parameter.name, &draft)
-                    .width(Length::Fill)
-                    .on_input(move |value| {
-                        Message::SetHumanAnswer(pending.node_id, parameter.name.clone(), value)
-                    }),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-        );
+                    .color(style::ERROR),
+            );
+        }
+        answers = answers.push(field);
     }
+    let decision_label = if submitting {
+        "Submitting…"
+    } else {
+        "Approve"
+    };
+    let reject_label = if submitting {
+        "Submitting…"
+    } else {
+        "Reject"
+    };
+    let actions = row![
+        style::pill(
+            decision_label,
+            style::primary_button,
+            (!submitting && !missing_required).then_some(Message::HumanDecision(true)),
+        ),
+        style::pill(
+            reject_label,
+            style::danger_button,
+            (!submitting).then_some(Message::HumanDecision(false)),
+        ),
+    ]
+    .spacing(style::SPACE_SM);
 
     style::warning_panel(
-        column![header, incoming, answers]
+        column![header, incoming, answers, actions]
             .spacing(style::SPACE_MD)
             .width(Length::Fill),
     )
@@ -336,8 +365,19 @@ fn thumbnail(bytes: Vec<u8>) -> Element<'static, Message> {
 fn tool_approval<'a>(
     approval: &'a crate::app::PendingApprovalView,
     enabled: bool,
+    submitting: bool,
 ) -> Element<'a, Message> {
     use iced::widget::button;
+    let approve_label = if submitting {
+        "Submitting…"
+    } else {
+        "Approve"
+    };
+    let reject_label = if submitting {
+        "Submitting…"
+    } else {
+        "Reject"
+    };
     container(
         column![
             text(format!(
@@ -359,11 +399,11 @@ fn tool_approval<'a>(
             .size(style::TEXT_OVERLINE)
             .color(style::TEXT_DIM),
             row![
-                button(text("Approve").size(style::TEXT_BODY))
+                button(text(approve_label).size(style::TEXT_BODY))
                     .padding(style::BUTTON_PADDING)
                     .style(style::primary_button)
                     .on_press_maybe(enabled.then_some(Message::ApproveCall(approval.approval.id))),
-                button(text("Reject").size(style::TEXT_BODY))
+                button(text(reject_label).size(style::TEXT_BODY))
                     .padding(style::BUTTON_PADDING)
                     .style(style::danger_button)
                     .on_press_maybe(enabled.then_some(Message::RejectCall(approval.approval.id))),
@@ -386,9 +426,10 @@ fn conversation<'a>(
     start: &StartDefinition,
 ) -> Element<'a, Message> {
     let active = app.run_active();
-    let draft = app.conversation_draft.as_str();
+    let draft = app.active_tab().conversation_draft.as_str();
     let attached = |kind: StartInputKind| {
-        app.conversation_attachments
+        app.active_tab()
+            .conversation_attachments
             .iter()
             .find(|(attached, _)| *attached == kind)
             .map(|(_, path)| path.clone())

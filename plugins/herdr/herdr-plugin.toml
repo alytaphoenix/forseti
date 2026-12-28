@@ -1,0 +1,15 @@
+id = "forseti.orchestrator"
+name = "Forseti Orchestrator"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Attach Herdr agents to a Forseti run through brokered MCP tools."
+platforms = ["linux", "macos", "windows"]
+
+[[build]]
+command = ["cargo", "install", "--path", "../..", "--bins"]
+
+[[actions]]
+id = "attach"
+title = "Attach Forseti MCP"
+contexts = ["workspace", "pane"]
+command = ["forseti-herdr"]

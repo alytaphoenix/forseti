@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "declarative",
+  "id": "forseti",
+  "name": "Forseti Orchestrator",
+  "version": "0.1.0",
+  "description": "Connect Orca agents to a Forseti run through brokered MCP tools.",
+  "engines": { "orca": ">=1.4.276" },
+  "contributes": {
+    "mcpServers": [{
+      "name": "forseti",
+      "command": "forseti-mcp",
+      "args": [],
+      "env": {
+        "FORSETI_DATABASE": "/absolute/path/to/forseti.redb",
+        "FORSETI_RUN_ID": "replace-with-run-uuid",
+        "FORSETI_AGENT_ID": "orchestrator"
+      }
+    }]
+  }
+}

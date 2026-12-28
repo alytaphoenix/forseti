@@ -6,10 +6,16 @@ rust-version = "1.96.1"
 default-run = "forseti"
 
 [dependencies]
+agent-client-protocol = { version = "=5.10.0", default-features = false, features = ["process", "stdio"] }
 base64 = "0.22"
 directories = "6"
 futures = "0.3"
 iced = { version = "0.14", features = ["canvas", "image", "highlighter", "tokio"] }
+iced_runtime = "=0.14.0"
+ratatui = "=0.30.2"
+crossterm = "=0.29.0"
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jsonschema = { version = "0.49.4", default-features = false }
@@ -27,8 +33,11 @@ switchyard-protocol = { git = "https://github.com/NVIDIA-NeMo/Switchyard.git", r
 switchyard-translation = { git = "https://github.com/NVIDIA-NeMo/Switchyard.git", rev = "5415db205c1f4db7e079731e7bf33a6609c67c8e" }
 thiserror = "2"
 time = { version = "=0.3.55", features = ["formatting", "parsing"] }
-tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+expectrl = { version = "=0.8.0", default-features = false }

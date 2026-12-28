@@ -10,10 +10,12 @@ use crate::{
 };
 
 pub fn view(app: &Forseti) -> Element<'_, Message> {
-    let Some(task) = app
-        .selected_task
-        .and_then(|id| app.runtime_tasks.iter().find(|task| task.id == id))
-    else {
+    let Some(task) = app.active_tab().selected_task.and_then(|id| {
+        app.active_tab()
+            .runtime_tasks
+            .iter()
+            .find(|task| task.id == id)
+    }) else {
         return style::empty_state("Task chat", "Select an active or completed task.");
     };
     let mut messages = column![].spacing(style::SPACE_SM).width(Length::Fill);
@@ -48,14 +50,27 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         );
     }
     let terminal = task.stage.is_terminal();
-    let can_send = app.selected_is_attached() && !terminal && !app.chat_draft.trim().is_empty();
-    let composer = row![
-        text_input("Send a follow-up to this agent…", &app.chat_draft)
+    let sending = app.active_tab().chat_send_in_flight;
+    let can_send = app.selected_is_attached()
+        && !terminal
+        && !sending
+        && !app.active_tab().chat_draft.trim().is_empty();
+    let composer_input = text_input(
+        "Send a follow-up to this agent…",
+        &app.active_tab().chat_draft,
+    )
+    .padding(style::SPACE_SM)
+    .width(Length::Fill);
+    let composer_input = if sending {
+        composer_input
+    } else {
+        composer_input
             .on_input(Message::ChatDraft)
             .on_submit_maybe(can_send.then_some(Message::SendChat))
-            .padding(style::SPACE_SM)
-            .width(Length::Fill),
-        button(text("Send").size(style::TEXT_BODY))
+    };
+    let composer = row![
+        composer_input,
+        button(text(if sending { "Sending…" } else { "Send" }).size(style::TEXT_BODY))
             .padding(style::BUTTON_PADDING)
             .style(style::primary_button)
             .on_press_maybe(can_send.then_some(Message::SendChat)),

@@ -125,6 +125,7 @@ pub struct NodeExecution {
     pub connected_tool_failures: Vec<String>,
     pub run_id: RunId,
     pub agent_id: String,
+    pub history: Vec<crate::model::AgentMessage>,
     pub dispatcher: Arc<dyn ToolDispatcher>,
 }
 
@@ -159,19 +160,21 @@ impl NodeExecution {
                 Ok(value) => Ok(one(Arc::new(GraphValue::Image(value)), PortId::Out)),
                 Err(message) => Err(NodeFailure::new(message)),
             },
-            NodeKind::Media { path } => match std::fs::read(&path) {
-                Ok(bytes) => Ok(one(
-                    Arc::new(GraphValue::File(crate::model::BinaryValue {
-                        path: path.clone(),
-                        bytes: Arc::new(bytes),
-                    })),
-                    PortId::Out,
-                )),
-                Err(error) => Err(NodeFailure::new(format!(
-                    "could not read media {}: {error}",
-                    path.display()
-                ))),
-            },
+            NodeKind::Media { path } => {
+                match crate::stage::read_capped_io(&path, crate::stage::MAX_STAGE_FILE_BYTES) {
+                    Ok(bytes) => Ok(one(
+                        Arc::new(GraphValue::File(crate::model::BinaryValue {
+                            path: path.clone(),
+                            bytes: Arc::new(bytes),
+                        })),
+                        PortId::Out,
+                    )),
+                    Err(error) => Err(NodeFailure::new(format!(
+                        "could not read media {}: {error}",
+                        path.display()
+                    ))),
+                }
+            }
             NodeKind::Scope {
                 root,
                 max_file_bytes,
@@ -189,6 +192,22 @@ impl NodeExecution {
                 Err(message) => Err(NodeFailure::new(message)),
             },
             NodeKind::Start(definition) => emit_start_values(&definition, &self.start_values),
+            NodeKind::WebhookTrigger(_) => {
+                let payload = self
+                    .start_values
+                    .text
+                    .clone()
+                    .or_else(|| {
+                        self.start_values
+                            .json
+                            .as_ref()
+                            .map(|value| value.to_string())
+                    })
+                    .ok_or_else(|| {
+                        NodeFailure::new("webhook trigger requires an HTTP request payload")
+                    })?;
+                Ok(one_text(payload))
+            }
             NodeKind::End(definition) => {
                 validate_output(self.received.iter(), "End", &[DataType::Text])?;
                 Ok(NodeOutput {
@@ -240,6 +259,7 @@ impl NodeExecution {
                     run_working_dir: self.run_working_dir,
                     inputs: self.received,
                     tools: self.tools,
+                    history: self.history,
                     dispatcher: self.dispatcher,
                 };
                 let output = agent::execute(request)
@@ -256,37 +276,7 @@ impl NodeExecution {
                 })
             }
             NodeKind::Logic { operation } => {
-                let values = self
-                    .received
-                    .iter()
-                    .map(|received| received.value.clone())
-                    .collect::<Vec<_>>();
-                let booleans = values
-                    .iter()
-                    .map(|value| match value.as_ref() {
-                        GraphValue::Boolean(value) => Ok(*value),
-                        other => Err(NodeFailure::new(format!(
-                            "{} input requires Boolean values; received {}",
-                            operation_label(operation),
-                            other.data_type().label()
-                        ))),
-                    })
-                    .collect::<Result<Vec<_>, NodeFailure>>()?;
-                let result = match operation {
-                    crate::model::LogicOperation::And => booleans.iter().all(|value| *value),
-                    crate::model::LogicOperation::Or => booleans.iter().any(|value| *value),
-                    crate::model::LogicOperation::Xor => {
-                        booleans.iter().filter(|value| **value).count() % 2 == 1
-                    }
-                    crate::model::LogicOperation::Not => {
-                        let [value] = booleans.as_slice() else {
-                            return Err(NodeFailure::new(
-                                "Logic Not requires exactly one Boolean input",
-                            ));
-                        };
-                        !value
-                    }
-                };
+                let result = evaluate_logic_operation(operation, &self.received)?;
                 Ok(one(Arc::new(GraphValue::Boolean(result)), PortId::Out))
             }
             NodeKind::Conditional { predicate } => {
@@ -316,10 +306,15 @@ impl NodeExecution {
             NodeKind::HumanGate { .. } => {
                 Err(NodeFailure::new("human gates are resolved by the runner"))
             }
+            NodeKind::Decision(definition) => {
+                crate::decision::execute(&definition, self.received).await
+            }
             kind @ (NodeKind::CodeStage(_)
+            | NodeKind::Container(_)
             | NodeKind::FileRead { .. }
             | NodeKind::FileCheck { .. }
             | NodeKind::HttpRequest(_)
+            | NodeKind::RestOutput(_)
             | NodeKind::JsonExtract { .. }
             | NodeKind::FileWrite { .. }
             | NodeKind::Env { .. }
@@ -370,6 +365,9 @@ pub struct Runner {
     /// Values the run's Start part receives; empty for workflows without one.
     #[serde(default)]
     start_values: StartValues,
+    /// Complete prior dock conversation turns visible to embedded agents.
+    #[serde(default)]
+    history: Vec<crate::model::AgentMessage>,
 }
 
 impl Runner {
@@ -384,6 +382,15 @@ impl Runner {
         run_working_dir: PathBuf,
         start_values: StartValues,
     ) -> Result<Self, WorkflowError> {
+        Self::new_with_history(workflow, run_working_dir, start_values, Vec::new())
+    }
+
+    pub fn new_with_history(
+        workflow: Workflow,
+        run_working_dir: PathBuf,
+        start_values: StartValues,
+        history: Vec<crate::model::AgentMessage>,
+    ) -> Result<Self, WorkflowError> {
         workflow.validate()?;
         if workflow
             .nodes
@@ -395,7 +402,7 @@ impl Runner {
                     .into(),
             ));
         }
-        Self::build(workflow, run_working_dir, start_values)
+        Self::build(workflow, run_working_dir, start_values, history)
     }
 
     pub fn new_callable(
@@ -404,13 +411,14 @@ impl Runner {
         start_values: StartValues,
     ) -> Result<Self, WorkflowError> {
         validate_callable(&workflow)?;
-        Self::build(workflow, run_working_dir, start_values)
+        Self::build(workflow, run_working_dir, start_values, Vec::new())
     }
 
     fn build(
         mut workflow: Workflow,
         run_working_dir: PathBuf,
         start_values: StartValues,
+        history: Vec<crate::model::AgentMessage>,
     ) -> Result<Self, WorkflowError> {
         agent::resolve_skills(&mut workflow, &run_working_dir).map_err(WorkflowError::Invalid)?;
         let order = workflow.section_aware_order()?;
@@ -429,6 +437,7 @@ impl Runner {
             run_working_dir,
             cancelled: false,
             start_values,
+            history,
         })
     }
 
@@ -627,15 +636,22 @@ impl Runner {
             let connected_tool_failures = self.connected_tool_failures(id);
             let tools = self.connected_tool_definitions(id);
             let pending_members = match &node.kind {
-                NodeKind::Agent(definition) if definition.mode == AgentMode::External => Some((
-                    definition.start,
-                    GroupFlow::Sequential,
-                    definition.reviews,
-                    vec![(
-                        definition.agent_id.clone(),
-                        definition.system_prompt.clone(),
-                    )],
-                )),
+                NodeKind::Agent(definition)
+                    if matches!(
+                        definition.mode,
+                        AgentMode::External | AgentMode::Orchestrator
+                    ) =>
+                {
+                    Some((
+                        definition.start,
+                        GroupFlow::Sequential,
+                        definition.reviews,
+                        vec![(
+                            definition.agent_id.clone(),
+                            definition.system_prompt.clone(),
+                        )],
+                    ))
+                }
                 NodeKind::AgentGroup(group) => Some((
                     group.start,
                     group.flow,
@@ -695,6 +711,7 @@ impl Runner {
                 connected_tool_failures,
                 run_id: services.run_id,
                 agent_id,
+                history: self.history.clone(),
                 dispatcher: services.dispatcher.clone(),
             });
         }
@@ -954,7 +971,105 @@ impl Runner {
     }
 }
 
-pub fn validate_for_run(workflow: &Workflow, run_working_dir: &Path) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationIssue {
+    pub field: String,
+    pub message: String,
+}
+
+impl ValidationIssue {
+    pub(crate) fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+}
+
+pub fn validate_configuration_issues(
+    workflow: &Workflow,
+    run_working_dir: &Path,
+) -> Result<Vec<(NodeId, ValidationIssue)>, String> {
+    workflow.validate().map_err(|error| error.to_string())?;
+    let mut issues = Vec::new();
+    for node in workflow.nodes.values() {
+        match &node.kind {
+            NodeKind::Tool(tool) => {
+                if let Err(error) = tool::validate_tool(tool) {
+                    issues.push((node.id, ValidationIssue::new("tool", error)));
+                }
+            }
+            NodeKind::WorkflowTool(definition) => {
+                if let Err(error) =
+                    tool::validate_agent_tool(&AgentTool::Workflow(definition.clone()))
+                {
+                    issues.push((node.id, ValidationIssue::new("tool", error)));
+                }
+            }
+            NodeKind::Conditional {
+                predicate: crate::model::Predicate::Matches(pattern),
+            } => {
+                if let Err(error) = regex::Regex::new(pattern) {
+                    issues.push((
+                        node.id,
+                        ValidationIssue::new("pattern", format!("invalid regex: {error}")),
+                    ));
+                }
+            }
+            NodeKind::Scope {
+                max_file_bytes,
+                max_total_bytes,
+                ..
+            } if *max_file_bytes == 0 || *max_total_bytes == 0 => {
+                issues.push((
+                    node.id,
+                    ValidationIssue::new(
+                        "max_file_bytes",
+                        "scope byte limits must be greater than zero",
+                    ),
+                ));
+            }
+            NodeKind::Agent(agent) => {
+                if let Some(acp) = &agent.acp {
+                    if let Err(error) = acp.validate() {
+                        issues.push((node.id, ValidationIssue::new("acp_command", error)));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for issue in crate::stage::validate_fields(&node.kind)
+            .into_iter()
+            .chain(crate::decision::validate_fields(&node.kind))
+            .chain(crate::webhook::validate_fields(&node.kind))
+        {
+            issues.push((node.id, issue));
+        }
+        if let Some(directory) = crate::stage::configured_working_dir(&node.kind) {
+            let resolved = if directory.is_absolute() {
+                directory.to_path_buf()
+            } else {
+                run_working_dir.join(directory)
+            };
+            if !resolved.is_dir() {
+                return Err(format!(
+                    "{}: working directory does not exist: {}",
+                    node.title,
+                    resolved.display()
+                ));
+            }
+        }
+    }
+    let mut resolved = workflow.clone();
+    agent::resolve_skills(&mut resolved, run_working_dir)?;
+    crate::external::validate_external(workflow)?;
+    Ok(issues)
+}
+
+pub(crate) fn validate_configuration(
+    workflow: &Workflow,
+    run_working_dir: &Path,
+) -> Result<(), String> {
     workflow.validate().map_err(|error| error.to_string())?;
     for node in workflow.nodes.values() {
         match &node.kind {
@@ -963,9 +1078,6 @@ pub fn validate_for_run(workflow: &Workflow, run_working_dir: &Path) -> Result<(
             }
             NodeKind::WorkflowTool(definition) => {
                 tool::validate_agent_tool(&AgentTool::Workflow(definition.clone()))
-                    .and_then(|()| {
-                        crate::workflow_tool::resolve(definition, run_working_dir).map(|_| ())
-                    })
                     .map_err(|error| format!("{}: {error}", node.title))?
             }
             NodeKind::Conditional {
@@ -989,6 +1101,12 @@ pub fn validate_for_run(workflow: &Workflow, run_working_dir: &Path) -> Result<(
         if let Err(error) = crate::stage::validate_kind(&node.kind) {
             return Err(format!("{}: {error}", node.title));
         }
+        if let Err(error) = crate::decision::validate_kind(&node.kind) {
+            return Err(format!("{}: {error}", node.title));
+        }
+        if let Err(error) = crate::webhook::validate_kind(&node.kind) {
+            return Err(format!("{}: {error}", node.title));
+        }
         if let Some(directory) = crate::stage::configured_working_dir(&node.kind) {
             let resolved = if directory.is_absolute() {
                 directory.to_path_buf()
@@ -1007,6 +1125,17 @@ pub fn validate_for_run(workflow: &Workflow, run_working_dir: &Path) -> Result<(
     let mut resolved = workflow.clone();
     agent::resolve_skills(&mut resolved, run_working_dir)?;
     crate::external::validate_external(workflow)
+}
+
+pub fn validate_for_run(workflow: &Workflow, run_working_dir: &Path) -> Result<(), String> {
+    validate_configuration(workflow, run_working_dir)?;
+    for node in workflow.nodes.values() {
+        if let NodeKind::WorkflowTool(definition) = &node.kind {
+            crate::workflow_tool::resolve(definition, run_working_dir)
+                .map_err(|error| format!("{}: {error}", node.title))?;
+        }
+    }
+    Ok(())
 }
 
 /// Answers restricted to the gate's declared parameters, in parameter order,
@@ -1138,7 +1267,7 @@ fn one_text(text: String) -> NodeOutput {
     one(Arc::new(GraphValue::Text(text)), PortId::Out)
 }
 
-fn operation_label(operation: crate::model::LogicOperation) -> &'static str {
+pub(crate) fn operation_label(operation: crate::model::LogicOperation) -> &'static str {
     match operation {
         crate::model::LogicOperation::And => "Logic And",
         crate::model::LogicOperation::Or => "Logic Or",
@@ -1147,7 +1276,39 @@ fn operation_label(operation: crate::model::LogicOperation) -> &'static str {
     }
 }
 
-fn evaluate_predicate(
+pub(crate) fn evaluate_logic_operation(
+    operation: crate::model::LogicOperation,
+    received: &[ReceivedValue],
+) -> Result<bool, NodeFailure> {
+    let booleans = received
+        .iter()
+        .map(|received| match received.value.as_ref() {
+            GraphValue::Boolean(value) => Ok(*value),
+            other => Err(NodeFailure::new(format!(
+                "{} input requires Boolean values; received {}",
+                operation_label(operation),
+                other.data_type().label()
+            ))),
+        })
+        .collect::<Result<Vec<_>, NodeFailure>>()?;
+    Ok(match operation {
+        crate::model::LogicOperation::And => booleans.iter().all(|value| *value),
+        crate::model::LogicOperation::Or => booleans.iter().any(|value| *value),
+        crate::model::LogicOperation::Xor => {
+            booleans.iter().filter(|value| **value).count() % 2 == 1
+        }
+        crate::model::LogicOperation::Not => {
+            let [value] = booleans.as_slice() else {
+                return Err(NodeFailure::new(
+                    "Logic Not requires exactly one Boolean input",
+                ));
+            };
+            !value
+        }
+    })
+}
+
+pub(crate) fn evaluate_predicate(
     predicate: &crate::model::Predicate,
     value: &GraphValue,
 ) -> Result<bool, String> {
@@ -1168,7 +1329,7 @@ fn evaluate_predicate(
     }
 }
 
-fn predicate_label(predicate: &crate::model::Predicate) -> &'static str {
+pub(crate) fn predicate_label(predicate: &crate::model::Predicate) -> &'static str {
     use crate::model::Predicate;
     match predicate {
         Predicate::Contains(_) => "Conditional Contains",
@@ -1202,7 +1363,7 @@ fn validate_output<'a>(
 }
 
 fn load_image(path: &Path) -> Result<crate::model::ImageValue, String> {
-    let bytes = std::fs::read(path)
+    let bytes = crate::stage::read_capped_io(path, crate::stage::MAX_STAGE_FILE_BYTES)
         .map_err(|error| format!("could not read image {}: {error}", path.display()))?;
     if bytes.is_empty() {
         return Err(format!("image is empty: {}", path.display()));
@@ -1241,14 +1402,22 @@ fn load_scope(
         return Err(format!("scope root does not exist: {}", root.display()));
     }
     if root.is_file() {
-        let bytes = std::fs::read(root)
-            .map_err(|error| format!("could not read scope file {}: {error}", root.display()))?;
-        if bytes.len() as u64 > max_file_bytes {
-            return Err(format!(
-                "scope file {} exceeds max_file_bytes",
-                root.display()
-            ));
-        }
+        let read_limit = max_file_bytes.min(crate::stage::MAX_STAGE_FILE_BYTES);
+        let bytes = match crate::stage::read_capped_io(root, read_limit) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(format!(
+                    "scope file {} exceeds max_file_bytes",
+                    root.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "could not read scope file {}: {error}",
+                    root.display()
+                ));
+            }
+        };
         let contents = std::str::from_utf8(&bytes)
             .map_err(|_| format!("scope file is not UTF-8: {}", root.display()))?;
         if bytes.len() as u64 > max_total_bytes {
@@ -1312,8 +1481,20 @@ fn load_scope(
             continue;
         }
         let path = root.join(&relative);
-        let bytes = std::fs::read(&path)
-            .map_err(|error| format!("could not read scope file {}: {error}", path.display()))?;
+        let read_limit = max_file_bytes.min(crate::stage::MAX_STAGE_FILE_BYTES);
+        let bytes = match crate::stage::read_capped_io(&path, read_limit) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                warnings.push(format!("skipped {label} (over max_file_bytes)"));
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "could not read scope file {}: {error}",
+                    path.display()
+                ));
+            }
+        };
         let Ok(contents) = std::str::from_utf8(&bytes) else {
             warnings.push(format!("skipped {label} (binary or non-UTF-8)"));
             continue;
@@ -1339,7 +1520,8 @@ mod tests {
     use crate::{
         dispatch::ToolInvocation,
         model::{
-            AgentDefinition, CodeStageDefinition, EndDefinition, FilePredicate, GithubPrAction,
+            AgentDefinition, CodeStageDefinition, DecisionDefinition, DecisionMode, DecisionOption,
+            DecisionProvider, DecisionRule, EndDefinition, FilePredicate, GithubPrAction,
             GithubPrDefinition, HttpHeader, HttpMethod, HttpRequestDefinition, HumanGateParameter,
             JiraAction, JiraIssueDefinition, LogicOperation, Point, Predicate, Rect,
         },
@@ -1427,6 +1609,19 @@ mod tests {
 
     fn output(workflow: &mut Workflow, x: f32) -> NodeId {
         workflow.add_node(NodeKind::TextOutput, Point { x, y: 120.0 }, None)
+    }
+
+    fn decision_definition(ids: &[&str]) -> DecisionDefinition {
+        DecisionDefinition {
+            options: ids
+                .iter()
+                .map(|id| DecisionOption {
+                    id: (*id).to_owned(),
+                    description: String::new(),
+                })
+                .collect(),
+            ..DecisionDefinition::default()
+        }
     }
 
     fn code_stage(program: &str, script: &str) -> NodeKind {
@@ -1597,6 +1792,461 @@ mod tests {
         assert_eq!(
             runner.node_run(false_output).expect("run").status,
             NodeStatus::Skipped
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_rules_select_one_branch_and_emit_the_response_json() {
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "please revise this", 0.0);
+        let decision = workflow.add_node(
+            NodeKind::Decision(DecisionDefinition {
+                mode: DecisionMode::Rules,
+                rules: vec![
+                    DecisionRule {
+                        predicate: Predicate::Contains("approve".into()),
+                        option: "approve".into(),
+                    },
+                    DecisionRule {
+                        predicate: Predicate::Contains("revise".into()),
+                        option: "revise".into(),
+                    },
+                ],
+                fallback: "approve".into(),
+                ..DecisionDefinition::default()
+            }),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let approve_output = output(&mut workflow, 320.0);
+        let revise_output = output(&mut workflow, 480.0);
+        let response_output = output(&mut workflow, 640.0);
+        workflow
+            .connect(source, PortId::Out, decision, PortId::In)
+            .expect("connect input");
+        workflow
+            .connect(decision, PortId::Branch(0), approve_output, PortId::In)
+            .expect("connect approve");
+        workflow
+            .connect(decision, PortId::Branch(1), revise_output, PortId::In)
+            .expect("connect revise");
+        workflow
+            .connect(decision, PortId::Response, response_output, PortId::In)
+            .expect("connect response");
+
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        assert_eq!(
+            runner.node_run(revise_output).expect("revise").status,
+            NodeStatus::Succeeded
+        );
+        assert_eq!(received_text(&runner, revise_output), "please revise this");
+        assert_eq!(
+            runner.node_run(approve_output).expect("approve").status,
+            NodeStatus::Skipped
+        );
+        assert_eq!(
+            received_text(&runner, response_output),
+            r#"{"choice":"revise","reason":"rule 1 matched","source":"rules"}"#
+        );
+        assert!(
+            runner
+                .node_run(decision)
+                .expect("decision")
+                .diagnostics
+                .contains(&"decision: revise (rules)".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_system_one_model_routes_the_selected_option() {
+        const SYSTEM_ONE_BODY: &str = r#"{"id":"r1","model":"local-decider","answers":{"course_of_action":{"value":{"type":"choice","choice":"escalate","probabilities":{"approve":0.1,"revise":0.2,"escalate":0.7}},"confidence":0.9}}}"#;
+        let (base, requests) = spawn_test_server(&[(200, SYSTEM_ONE_BODY)]);
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "please escalate this", 0.0);
+        let mut definition = decision_definition(&["approve", "revise", "escalate"]);
+        definition.mode = DecisionMode::Model;
+        definition.model.provider = DecisionProvider::SystemOne;
+        definition.model.endpoint = format!("{base}/custom/systemone");
+        definition.model.model = "local-decider".into();
+        definition.model.instructions = "Pick the course of action.".into();
+        let decision = workflow.add_node(
+            NodeKind::Decision(definition),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let approve_output = output(&mut workflow, 320.0);
+        let revise_output = output(&mut workflow, 480.0);
+        let escalate_output = output(&mut workflow, 640.0);
+        let response_output = output(&mut workflow, 800.0);
+        workflow
+            .connect(source, PortId::Out, decision, PortId::In)
+            .expect("connect input");
+        for (port, sink) in [
+            (PortId::Branch(0), approve_output),
+            (PortId::Branch(1), revise_output),
+            (PortId::Branch(2), escalate_output),
+            (PortId::Response, response_output),
+        ] {
+            workflow
+                .connect(decision, port, sink, PortId::In)
+                .expect("connect decision output");
+        }
+
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("System One request");
+        assert!(
+            request_line(&request).starts_with("POST /custom/systemone HTTP/1.1"),
+            "{request}"
+        );
+        assert!(
+            !request
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("authorization:")),
+            "{request}"
+        );
+        let body = request_body(&request);
+        assert_eq!(body["model"].as_str(), Some("local-decider"));
+        let question = &body["questions"]["course_of_action"];
+        assert_eq!(question["type"].as_str(), Some("choice"));
+        let criteria = question["criteria"].as_object().expect("criteria");
+        assert_eq!(criteria.len(), 3);
+        for id in ["approve", "revise", "escalate"] {
+            assert!(criteria.contains_key(id), "missing criterion {id}");
+        }
+        assert_eq!(
+            body["state"]["inputs"][0]["text"].as_str(),
+            Some("please escalate this")
+        );
+        assert_eq!(
+            runner.node_run(escalate_output).expect("escalate").status,
+            NodeStatus::Succeeded
+        );
+        assert_eq!(
+            runner.node_run(approve_output).expect("approve").status,
+            NodeStatus::Skipped
+        );
+        assert_eq!(
+            runner.node_run(revise_output).expect("revise").status,
+            NodeStatus::Skipped
+        );
+        let response: serde_json::Value =
+            serde_json::from_str(&received_text(&runner, response_output)).expect("response JSON");
+        assert_eq!(response["choice"].as_str(), Some("escalate"));
+        assert_eq!(response["source"].as_str(), Some("system_one"));
+        assert_eq!(response["probabilities"]["escalate"].as_f64(), Some(0.7));
+        assert_eq!(response["confidence"].as_f64(), Some(0.9));
+        assert_eq!(
+            runner.node_run(decision).expect("decision").selected_models,
+            vec!["local-decider".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_chat_model_routes_the_replied_option() {
+        let (base, requests) = spawn_test_server(&[(
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"  revise\n"}}]}"#,
+        )]);
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "please revise this", 0.0);
+        let mut definition = decision_definition(&["approve", "revise"]);
+        definition.mode = DecisionMode::Model;
+        definition.model.provider = DecisionProvider::Chat;
+        definition.model.endpoint = format!("{base}/custom/chat");
+        definition.model.model = "chat-decider".into();
+        definition.model.instructions = "Choose the next step.".into();
+        let decision = workflow.add_node(
+            NodeKind::Decision(definition),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let approve_output = output(&mut workflow, 320.0);
+        let revise_output = output(&mut workflow, 480.0);
+        let response_output = output(&mut workflow, 640.0);
+        workflow
+            .connect(source, PortId::Out, decision, PortId::In)
+            .expect("connect input");
+        workflow
+            .connect(decision, PortId::Branch(0), approve_output, PortId::In)
+            .expect("connect approve");
+        workflow
+            .connect(decision, PortId::Branch(1), revise_output, PortId::In)
+            .expect("connect revise");
+        workflow
+            .connect(decision, PortId::Response, response_output, PortId::In)
+            .expect("connect response");
+
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("chat request");
+        assert!(
+            request_line(&request).starts_with("POST /custom/chat HTTP/1.1"),
+            "{request}"
+        );
+        let body = request_body(&request);
+        let system = body["messages"][0]["content"]
+            .as_str()
+            .expect("system message");
+        assert!(system.contains("- approve"), "{system}");
+        assert!(system.contains("- revise"), "{system}");
+        assert_eq!(
+            runner.node_run(revise_output).expect("revise").status,
+            NodeStatus::Succeeded
+        );
+        assert_eq!(
+            runner.node_run(approve_output).expect("approve").status,
+            NodeStatus::Skipped
+        );
+        assert_eq!(
+            received_text(&runner, response_output),
+            r#"{"choice":"revise","reason":"revise","source":"chat"}"#
+        );
+    }
+
+    fn chat_decision_workflow(base: &str) -> (Workflow, NodeId) {
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "please revise this", 0.0);
+        let mut definition = decision_definition(&["approve", "revise"]);
+        definition.mode = DecisionMode::Model;
+        definition.model.provider = DecisionProvider::Chat;
+        definition.model.endpoint = format!("{base}/chat");
+        definition.model.model = "chat-decider".into();
+        let decision = workflow.add_node(
+            NodeKind::Decision(definition),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        workflow
+            .connect(source, PortId::Out, decision, PortId::In)
+            .expect("connect input");
+        (workflow, decision)
+    }
+
+    #[tokio::test]
+    async fn decision_model_failures_are_reported() {
+        let (base, requests) =
+            spawn_test_server(&[(200, r#"{"choices":[{"message":{"content":"maybe"}}]}"#)]);
+        let (workflow, decision) = chat_decision_workflow(&base);
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Failed);
+        let failed = runner.node_run(decision).expect("decision");
+        assert_eq!(failed.status, NodeStatus::Failed);
+        assert!(
+            failed.diagnostics.iter().any(|line| line.contains(
+                "decision model replied \"maybe\", which is not one of: approve, revise"
+            )),
+            "{:?}",
+            failed.diagnostics
+        );
+        let _request = requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("invalid reply request");
+
+        let (base, requests) = spawn_test_server(&[(500, "boom")]);
+        let (workflow, decision) = chat_decision_workflow(&base);
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Failed);
+        let failed = runner.node_run(decision).expect("decision");
+        assert_eq!(failed.status, NodeStatus::Failed);
+        assert!(
+            failed
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("decision model returned HTTP 500")),
+            "{:?}",
+            failed.diagnostics
+        );
+        let _request = requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("HTTP failure request");
+    }
+
+    #[tokio::test]
+    async fn decision_chat_sends_bearer_key() {
+        unsafe { std::env::set_var("FORSETI_TEST_DECISION_KEY", "secret-token") };
+        let (base, requests) =
+            spawn_test_server(&[(200, r#"{"choices":[{"message":{"content":"revise"}}]}"#)]);
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "please revise this", 0.0);
+        let mut definition = decision_definition(&["approve", "revise"]);
+        definition.mode = DecisionMode::Model;
+        definition.model.provider = DecisionProvider::Chat;
+        definition.model.endpoint = format!("{base}/chat");
+        definition.model.model = "chat-decider".into();
+        definition.model.api_key_env = "FORSETI_TEST_DECISION_KEY".into();
+        let decision = workflow.add_node(
+            NodeKind::Decision(definition),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        workflow
+            .connect(source, PortId::Out, decision, PortId::In)
+            .expect("connect input");
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("authenticated request");
+        assert!(
+            request
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("authorization: Bearer secret-token")),
+            "{request}"
+        );
+        unsafe { std::env::remove_var("FORSETI_TEST_DECISION_KEY") };
+    }
+
+    #[tokio::test]
+    async fn decision_logic_mode_emits_boolean_and_routes_false_branch() {
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "hello", 0.0);
+        let conditional = workflow.add_node(
+            NodeKind::Conditional {
+                predicate: Predicate::Contains("hello".into()),
+            },
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        let mut definition = decision_definition(&["approve", "revise"]);
+        definition.mode = DecisionMode::Logic;
+        definition.logic_operation = LogicOperation::Not;
+        let decision = workflow.add_node(
+            NodeKind::Decision(definition),
+            Point { x: 320.0, y: 0.0 },
+            None,
+        );
+        let true_output = output(&mut workflow, 480.0);
+        let false_output = output(&mut workflow, 640.0);
+        let decision_output = output(&mut workflow, 800.0);
+        let response_output = output(&mut workflow, 960.0);
+        workflow
+            .connect(source, PortId::Out, conditional, PortId::In)
+            .expect("connect source");
+        workflow
+            .connect(conditional, PortId::Decision, decision, PortId::In)
+            .expect("connect Boolean input");
+        for (port, sink) in [
+            (PortId::Branch(0), true_output),
+            (PortId::Branch(1), false_output),
+            (PortId::Decision, decision_output),
+            (PortId::Response, response_output),
+        ] {
+            workflow
+                .connect(decision, port, sink, PortId::In)
+                .expect("connect logic output");
+        }
+
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        assert_eq!(
+            runner.node_run(true_output).expect("true").status,
+            NodeStatus::Skipped
+        );
+        assert_eq!(
+            runner.node_run(false_output).expect("false").status,
+            NodeStatus::Succeeded
+        );
+        assert_eq!(emitted_decision(&runner, decision), Some(false));
+        let decision_values = &runner
+            .node_run(decision_output)
+            .expect("decision output")
+            .received;
+        assert_eq!(
+            decision_values
+                .last()
+                .expect("Boolean result")
+                .value
+                .as_ref(),
+            &GraphValue::Boolean(false)
+        );
+        let response: serde_json::Value =
+            serde_json::from_str(&received_text(&runner, response_output)).expect("response JSON");
+        assert_eq!(response["choice"].as_str(), Some("revise"));
+        assert_eq!(response["source"].as_str(), Some("logic"));
+        assert_eq!(
+            response["reason"].as_str(),
+            Some("Logic Not evaluated to false")
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_output_fires_request_without_emitting_response_payload() {
+        let (base, requests) = spawn_test_server(&[(200, "response body must be discarded")]);
+        let mut workflow = Workflow::default();
+        let source = chat(&mut workflow, "request body", 0.0);
+        let rest = workflow.add_node(
+            NodeKind::RestOutput(HttpRequestDefinition {
+                url: format!("{base}/custom/rest"),
+                method: HttpMethod::Post,
+                ..HttpRequestDefinition::default()
+            }),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        workflow
+            .connect(source, PortId::Out, rest, PortId::In)
+            .expect("connect REST input");
+
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("REST request");
+        assert!(
+            request_line(&request).starts_with("POST /custom/rest HTTP/1.1"),
+            "{request}"
+        );
+        assert_eq!(request.split("\r\n\r\n").nth(1), Some("request body"));
+        let rest_run = runner.node_run(rest).expect("REST run");
+        assert_eq!(rest_run.status, NodeStatus::Succeeded);
+        assert!(rest_run.emitted.is_empty());
+        assert!(
+            rest_run
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("HTTP 200")),
+            "{:?}",
+            rest_run.diagnostics
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_output_records_http_errors_without_routes() {
+        let (base, requests) = spawn_test_server(&[(500, "ignored error body")]);
+        let mut workflow = Workflow::default();
+        let rest = workflow.add_node(
+            NodeKind::RestOutput(HttpRequestDefinition {
+                url: format!("{base}/configured"),
+                method: HttpMethod::Post,
+                body: "configured body".into(),
+                ..HttpRequestDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+
+        let runner = run(workflow).await;
+        assert_eq!(runner.finish_status(), RunStatus::Completed);
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("configured REST request");
+        assert_eq!(request.split("\r\n\r\n").nth(1), Some("configured body"));
+        let rest_run = runner.node_run(rest).expect("REST run");
+        assert_eq!(rest_run.status, NodeStatus::Succeeded);
+        assert!(rest_run.emitted.is_empty());
+        assert!(
+            rest_run
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("HTTP 500")),
+            "{:?}",
+            rest_run.diagnostics
         );
     }
 
@@ -2370,6 +3020,90 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|message| message.contains("max_total_bytes"))
+        );
+    }
+
+    #[tokio::test]
+    async fn media_image_and_scope_enforce_bounded_file_reads() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let oversized = root.path().join("oversized.bin");
+        std::fs::File::create(&oversized)
+            .expect("create sparse file")
+            .set_len(crate::stage::MAX_STAGE_FILE_BYTES + 1)
+            .expect("sparse length");
+
+        for (kind, output_kind) in [
+            (
+                NodeKind::Media {
+                    path: oversized.clone(),
+                },
+                NodeKind::MediaOutput,
+            ),
+            (
+                NodeKind::Image {
+                    path: oversized.clone(),
+                },
+                NodeKind::ImageOutput,
+            ),
+        ] {
+            let mut workflow = Workflow::default();
+            let source = workflow.add_node(kind, Point::default(), None);
+            let target = workflow.add_node(output_kind, Point::default(), None);
+            workflow
+                .connect(source, PortId::Out, target, PortId::In)
+                .expect("connect oversized input");
+            let runner = run(workflow).await;
+            let node = runner.node_run(source).expect("source run");
+            assert_eq!(node.status, NodeStatus::Failed);
+            assert!(
+                node.diagnostics
+                    .iter()
+                    .any(|message| message.contains("over the 16777216 byte limit")),
+                "{:?}",
+                node.diagnostics
+            );
+        }
+
+        let small = root.path().join("small.txt");
+        std::fs::write(&small, "12345").expect("small file");
+        let mut workflow = Workflow::default();
+        let scope = workflow.add_node(
+            NodeKind::Scope {
+                root: small.clone(),
+                max_file_bytes: 4,
+                max_total_bytes: 1024,
+            },
+            Point::default(),
+            None,
+        );
+        let target = workflow.add_node(NodeKind::TextOutput, Point::default(), None);
+        workflow
+            .connect(scope, PortId::Out, target, PortId::In)
+            .expect("connect scope");
+        let runner = run(workflow).await;
+        assert_eq!(
+            runner.node_run(scope).expect("scope run").status,
+            NodeStatus::Failed
+        );
+
+        let mut workflow = Workflow::default();
+        let scope = workflow.add_node(
+            NodeKind::Scope {
+                root: oversized,
+                max_file_bytes: u64::MAX,
+                max_total_bytes: u64::MAX,
+            },
+            Point::default(),
+            None,
+        );
+        let target = workflow.add_node(NodeKind::TextOutput, Point::default(), None);
+        workflow
+            .connect(scope, PortId::Out, target, PortId::In)
+            .expect("connect scope ceiling");
+        let runner = run(workflow).await;
+        assert_eq!(
+            runner.node_run(scope).expect("scope run").status,
+            NodeStatus::Failed
         );
     }
 
@@ -3409,5 +4143,88 @@ mod tests {
             Some(r#"{"errorMessages":["bad request"]}"#)
         );
         assert_eq!(emitted_decision(&runner, failing), Some(false));
+    }
+
+    #[test]
+    fn validate_configuration_issues_collects_independent_node_fields() {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let mut workflow = Workflow::default();
+        let hook = workflow.add_node(
+            NodeKind::WebhookTrigger(crate::model::WebhookTriggerDefinition {
+                path: "bad?query".into(),
+                token_env: String::new(),
+            }),
+            crate::model::Point::default(),
+            None,
+        );
+        let http = workflow.add_node(
+            NodeKind::HttpRequest(crate::model::HttpRequestDefinition {
+                url: "not-a-url".into(),
+                timeout_secs: 0,
+                ..crate::model::HttpRequestDefinition::default()
+            }),
+            crate::model::Point { x: 150.0, y: 0.0 },
+            None,
+        );
+        let end = workflow.add_node(
+            NodeKind::End(crate::model::EndDefinition {
+                target: crate::model::EndTarget::Chat,
+            }),
+            crate::model::Point { x: 300.0, y: 0.0 },
+            None,
+        );
+        workflow
+            .connect(hook, PortId::Out, http, PortId::In)
+            .unwrap();
+        workflow
+            .connect(http, PortId::Out, end, PortId::In)
+            .unwrap();
+        workflow.validate().expect("structural workflow valid");
+
+        let issues = validate_configuration_issues(&workflow, root.path())
+            .expect("field issues are not structural errors");
+        let keys_for = |node_id: NodeId| {
+            issues
+                .iter()
+                .filter(|(id, _)| *id == node_id)
+                .map(|(_, issue)| issue.field.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let hook_keys = keys_for(hook);
+        assert!(
+            hook_keys.contains("webhook_path") && hook_keys.contains("webhook_token_env"),
+            "{hook_keys:?}"
+        );
+        let http_keys = keys_for(http);
+        assert!(
+            http_keys.contains("url") && http_keys.contains("timeout"),
+            "{http_keys:?}"
+        );
+
+        let mut model = crate::model::DecisionDefinition {
+            mode: crate::model::DecisionMode::Model,
+            ..crate::model::DecisionDefinition::default()
+        };
+        model.options[0].id = "bad id".into();
+        model.model.endpoint = "not-a-url".into();
+        model.model.model.clear();
+        model.model.timeout_secs = 0;
+        let decision_issues = crate::decision::validate_fields(&NodeKind::Decision(model.clone()));
+        let decision_keys = decision_issues
+            .iter()
+            .map(|issue| issue.field.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for expected in [
+            "decision_option_0_id",
+            "decision_endpoint",
+            "decision_model",
+            "timeout",
+        ] {
+            assert!(decision_keys.contains(expected), "{decision_keys:?}");
+        }
+        assert_eq!(
+            crate::decision::validate_kind(&NodeKind::Decision(model)).unwrap_err(),
+            decision_issues[0].message
+        );
     }
 }

@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -16,13 +17,16 @@ use switchyard_libsy::{
 use switchyard_protocol::{
     Category as RoutingCategory, ContentBlock, ImageSource, InstructionBlock, LlmRequest,
     LlmResponse, Message, Metadata, ModelId, Request, Response, Role, Tool as ProviderTool,
-    ToolCall, ToolDefinition, ToolResult, WireFormat,
+    ToolCall, ToolDefinition, ToolResult, WireFormat, text_response,
 };
 use switchyard_translation::{decode_aggregated_response, encode_request};
 
 use crate::{
     dispatch::ToolDispatcher,
-    model::{AgentDefinition, AgentTool, NodeId, NodeKind, RunId, TaskId, Workflow},
+    model::{
+        AgentDefinition, AgentMessage, AgentRole, AgentTool, ModelTarget, ModelTargetTier,
+        ModelTargetTransport, NodeId, NodeKind, RouteStrategy, RunId, TaskId, Workflow,
+    },
     run::ReceivedValue,
     tool,
 };
@@ -33,6 +37,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Largest skill file that can be inlined into an agent system prompt.
 pub const MAX_SKILL_BYTES: usize = 262_144;
+pub const MAX_TOTAL_SKILL_BYTES: usize = 1024 * 1024;
 
 /// Inline every agent node's configured skill files into its system prompt.
 /// Runners and run validation resolve skills on their own workflow copy, so the
@@ -49,9 +54,19 @@ pub fn resolve_skills(workflow: &mut Workflow, run_working_dir: &Path) -> Result
         if !definition.system_prompt.trim().is_empty() {
             sections.push(definition.system_prompt.clone());
         }
+        let mut total_skill_bytes = 0_usize;
         for path in &definition.skills {
             let resolved = skill_file(path, run_working_dir);
-            let contents = std::fs::read(&resolved)
+            let metadata = std::fs::metadata(&resolved)
+                .map_err(|error| format!("could not read skill {}: {error}", path.display()))?;
+            if !metadata.is_file() {
+                return Err(format!("skill {} is not a regular file", path.display()));
+            }
+            let file = std::fs::File::open(&resolved)
+                .map_err(|error| format!("could not read skill {}: {error}", path.display()))?;
+            let mut contents = Vec::new();
+            file.take((MAX_SKILL_BYTES + 1) as u64)
+                .read_to_end(&mut contents)
                 .map_err(|error| format!("could not read skill {}: {error}", path.display()))?;
             if contents.len() > MAX_SKILL_BYTES {
                 return Err(format!(
@@ -63,6 +78,10 @@ pub fn resolve_skills(workflow: &mut Workflow, run_working_dir: &Path) -> Result
                 .map_err(|_| format!("skill {} is not UTF-8", path.display()))?;
             if text.trim().is_empty() {
                 return Err(format!("skill {} is empty", path.display()));
+            }
+            total_skill_bytes = total_skill_bytes.saturating_add(text.len());
+            if total_skill_bytes > MAX_TOTAL_SKILL_BYTES {
+                return Err(format!("skills exceed {MAX_TOTAL_SKILL_BYTES} total bytes"));
             }
             sections.push(format!("## Skill: {}\n\n{}", path.display(), text));
         }
@@ -95,6 +114,8 @@ pub struct AgentRequest {
     pub run_working_dir: PathBuf,
     pub inputs: Vec<ReceivedValue>,
     pub tools: Vec<AgentTool>,
+    /// Complete prior User/Assistant turns, oldest first.
+    pub history: Vec<AgentMessage>,
     pub dispatcher: Arc<dyn ToolDispatcher>,
 }
 
@@ -106,9 +127,7 @@ impl std::fmt::Debug for AgentRequest {
             .field("node_id", &self.node_id)
             .field("task_id", &self.task_id)
             .field("agent_id", &self.agent_id)
-            .field("definition", &self.definition)
             .field("run_working_dir", &self.run_working_dir)
-            .field("inputs", &self.inputs)
             .field("tools", &self.tools)
             .finish()
     }
@@ -143,11 +162,54 @@ pub enum AgentError {
     Json(#[from] serde_json::Error),
 }
 
-pub async fn execute(request: AgentRequest) -> Result<AgentOutput, AgentError> {
-    let definition = request.definition;
-    if definition.base_url.trim().is_empty() {
-        return Err(AgentError::Message("agent base URL is required".into()));
+/// Convert complete prior turns into provider messages, retaining only as much
+/// of the newest history as fits the 64 KiB budget. Truncation is UTF-8 safe.
+pub(crate) fn bounded_history_messages(history: &[AgentMessage]) -> Vec<Message> {
+    const BUDGET: usize = 64 * 1024;
+    fn to_message(message: &AgentMessage) -> Message {
+        Message {
+            role: match message.role {
+                AgentRole::User => Role::User,
+                AgentRole::Assistant => Role::Assistant,
+            },
+            content: vec![ContentBlock::Text {
+                text: message.text.clone(),
+            }],
+        }
     }
+    let mut pairs: Vec<(&AgentMessage, &AgentMessage)> = Vec::new();
+    let mut pending_user: Option<&AgentMessage> = None;
+    for message in history {
+        match message.role {
+            AgentRole::User => pending_user = Some(message),
+            AgentRole::Assistant => {
+                if let Some(user) = pending_user.take() {
+                    pairs.push((user, message));
+                }
+            }
+        }
+    }
+    let mut used = 0usize;
+    let mut kept = Vec::new();
+    for (user, assistant) in pairs.into_iter().rev() {
+        let bytes = user.text.len() + assistant.text.len();
+        if used + bytes > BUDGET {
+            break;
+        }
+        used += bytes;
+        kept.push((to_message(user), to_message(assistant)));
+    }
+    kept.into_iter()
+        .rev()
+        .flat_map(|(user, assistant)| [user, assistant])
+        .collect()
+}
+
+pub async fn execute(request: AgentRequest) -> Result<AgentOutput, AgentError> {
+    if let Some(acp) = &request.definition.acp {
+        return crate::acp::execute_acp_request(&request, acp).await;
+    }
+    let definition = request.definition;
     if definition.efficient_model.trim().is_empty() || definition.capable_model.trim().is_empty() {
         return Err(AgentError::Message(
             "efficient and capable model IDs are required".into(),
@@ -159,29 +221,42 @@ pub async fn execute(request: AgentRequest) -> Result<AgentOutput, AgentError> {
             "agent requires at least one input part".into(),
         ));
     }
+    let mut messages = bounded_history_messages(&request.history);
+    messages.push(Message {
+        role: Role::User,
+        content,
+    });
 
-    let api_key = if definition.api_key_env.trim().is_empty() {
-        None
-    } else {
-        match std::env::var(definition.api_key_env.trim()) {
-            Ok(value) if !value.is_empty() => Some(value),
-            _ => {
-                return Err(AgentError::MissingApiKey {
-                    name: definition.api_key_env.trim().to_owned(),
-                });
-            }
-        }
+    let executor = ModelExecutor {
+        default_base_url: definition.base_url.clone(),
+        default_api_key_env: definition.api_key_env.clone(),
+        default_client: tokio::sync::OnceCell::new(),
+        targets: definition.model_targets.clone(),
+        run_working_dir: request.run_working_dir.clone(),
     };
-    let client = ProviderClient::new(&definition.base_url, api_key)?;
-    let efficient = ModelId::from(definition.efficient_model.clone());
-    let capable = ModelId::from(definition.capable_model.clone());
+    // StageRouter selects `first_model_for(category)`, so an override target must
+    // occupy slot 0 of its tier to be reachable at all.
+    let efficient = definition
+        .model_target(ModelTargetTier::Efficient)
+        .map(|target| ModelId::from(target.model_id.clone()))
+        .unwrap_or_else(|| ModelId::from(definition.efficient_model.clone()));
+    let capable = definition
+        .model_target(ModelTargetTier::Capable)
+        .map(|target| ModelId::from(target.model_id.clone()))
+        .unwrap_or_else(|| ModelId::from(definition.capable_model.clone()));
+    let route_strategy = if definition.route.enabled {
+        definition.route.strategy
+    } else {
+        RouteStrategy::EfficientFirst
+    };
+    let mut any_models = vec![efficient.clone()];
+    if capable.as_str() != efficient.as_str() {
+        any_models.push(capable.clone());
+    }
     let models = std::sync::Arc::new(RuntimeModels::new(HashMap::from([
         (RoutingCategory::Efficient, vec![efficient.clone()]),
         (RoutingCategory::Capable, vec![capable.clone()]),
-        (
-            RoutingCategory::Any,
-            vec![efficient.clone(), capable.clone()],
-        ),
+        (RoutingCategory::Any, any_models),
     ])));
     // Efficient-first Auto routing. The 0.3 threshold lets one hard tool failure
     // corroborate an escalation instead of requiring a second error.
@@ -213,10 +288,6 @@ pub async fn execute(request: AgentRequest) -> Result<AgentOutput, AgentError> {
         })
         .collect::<Vec<_>>();
 
-    let mut messages = vec![Message {
-        role: Role::User,
-        content,
-    }];
     let mut selected_models = Vec::new();
     let mut tool_calls = Vec::new();
     let mut rounds = 0_usize;
@@ -236,17 +307,18 @@ pub async fn execute(request: AgentRequest) -> Result<AgentOutput, AgentError> {
             }),
         };
 
-        let outcome = route(router.clone(), provider_request, models.clone(), &client).await?;
-        selected_models.push(
-            outcome
-                .selected_model_id()
-                .map_err(|error| AgentError::Message(error.to_string()))?
-                .to_string(),
-        );
-        let response = match outcome.response {
-            Some(response) => response,
-            None => client.send(outcome.request).await?,
-        };
+        let (response, selected_model) = send_turn(
+            route_strategy,
+            router.clone(),
+            provider_request,
+            models.clone(),
+            &executor,
+            &efficient,
+            &capable,
+            definition.route.enabled,
+        )
+        .await?;
+        selected_models.push(selected_model);
         let aggregate = response
             .llm_response
             .into_agg()
@@ -336,11 +408,70 @@ pub async fn execute(request: AgentRequest) -> Result<AgentOutput, AgentError> {
     }
 }
 
+async fn send_turn(
+    strategy: RouteStrategy,
+    router: std::sync::Arc<dyn Algorithm>,
+    request: Request,
+    models: std::sync::Arc<RuntimeModels>,
+    executor: &ModelExecutor,
+    efficient: &ModelId,
+    capable: &ModelId,
+    allow_fallbacks: bool,
+) -> Result<(Response, String), AgentError> {
+    let selected = match strategy {
+        RouteStrategy::EfficientFirst => {
+            let outcome = route(router, request, models, executor).await?;
+            let primary = outcome
+                .selected_model_ids
+                .first()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            if let Some(response) = outcome.response {
+                return Ok((response, primary));
+            }
+            if !allow_fallbacks {
+                // Un-routed agents must preserve single-attempt error semantics
+                // (a 500 or redirect is surfaced, never retried on another model).
+                return executor
+                    .send(&primary, outcome.request)
+                    .await
+                    .map(|response| (response, primary));
+            }
+            // FallThrough returns response=None; with route policy enabled the
+            // client tries `selected_model_ids` (primary + fallbacks) in order.
+            return send_candidates(executor, outcome.request, outcome.selected_model_ids).await;
+        }
+        RouteStrategy::EfficientOnly => efficient.clone(),
+        RouteStrategy::CapableOnly => capable.clone(),
+    };
+    let mut request = request;
+    request.llm_request.model = Some(selected.to_string());
+    let response = executor.send(selected.as_str(), request).await?;
+    Ok((response, selected.to_string()))
+}
+
+async fn send_candidates(
+    executor: &ModelExecutor,
+    mut request: Request,
+    candidates: Vec<ModelId>,
+) -> Result<(Response, String), AgentError> {
+    let mut last_error = None;
+    for candidate in candidates {
+        request.llm_request.model = Some(candidate.to_string());
+        match executor.send(candidate.as_str(), request.clone()).await {
+            Ok(response) => return Ok((response, candidate.to_string())),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| AgentError::Message("routing selected no candidate models".into())))
+}
+
 async fn route(
     router: std::sync::Arc<dyn Algorithm>,
     request: Request,
     models: std::sync::Arc<RuntimeModels>,
-    client: &ProviderClient,
+    executor: &ModelExecutor,
 ) -> Result<RoutingOutcome, AgentError> {
     let stream = router.run_stream(request, models, State::default());
     tokio::pin!(stream);
@@ -348,15 +479,29 @@ async fn route(
         match stream.next().await {
             Some(Ok(Step::CallModel(call))) => {
                 let provider_request = call.request.clone();
-                let target = call.models.first().cloned();
-                let result = client.send(provider_request).await;
-                let result = result.map_err(|error| {
-                    switchyard_libsy::LibsyError::external("forseti provider call", error)
-                });
+                let candidates = if call.models.is_empty() {
+                    provider_request
+                        .llm_request
+                        .model
+                        .as_deref()
+                        .map(|model| vec![ModelId::from(model.to_owned())])
+                        .unwrap_or_default()
+                } else if call.recover_errors {
+                    call.models.clone()
+                } else {
+                    call.models.iter().take(1).cloned().collect()
+                };
+                // Passing Err into respond lets libsy apply its own recovery when
+                // all candidates fail (respecting call.recover_errors).
+                let result = send_candidates(executor, provider_request, candidates)
+                    .await
+                    .map(|(response, _)| response)
+                    .map_err(|error| {
+                        switchyard_libsy::LibsyError::external("forseti provider call", error)
+                    });
                 call.respond(std::future::ready(result))
                     .await
                     .map_err(|error| AgentError::Message(error.to_string()))?;
-                let _ = target;
             }
             Some(Ok(Step::CallDecision(_))) => {
                 return Err(AgentError::Message(
@@ -432,6 +577,79 @@ async fn execute_tool_call(
         .await
 }
 
+fn resolve_api_key(api_key_env: &str) -> Result<Option<String>, AgentError> {
+    if api_key_env.trim().is_empty() {
+        return Ok(None);
+    }
+    match std::env::var(api_key_env.trim()) {
+        Ok(value) if !value.is_empty() => Ok(Some(value)),
+        _ => Err(AgentError::MissingApiKey {
+            name: api_key_env.trim().to_owned(),
+        }),
+    }
+}
+
+/// Executes Switchyard model calls against either the node's default HTTP
+/// endpoint or a configured per-tier `ModelTarget` (HTTP or ACP).
+struct ModelExecutor {
+    default_base_url: String,
+    default_api_key_env: String,
+    default_client: tokio::sync::OnceCell<ProviderClient>,
+    targets: Vec<ModelTarget>,
+    run_working_dir: PathBuf,
+}
+
+impl ModelExecutor {
+    async fn send(&self, model_id: &str, mut request: Request) -> Result<Response, AgentError> {
+        let Some(target) = self
+            .targets
+            .iter()
+            .find(|target| target.model_id == model_id)
+        else {
+            // Resolve the default HTTP API key/client only when an HTTP call is
+            // actually made, so pure ACP-target runs never need OPENAI_API_KEY.
+            let client = self
+                .default_client
+                .get_or_try_init(|| async {
+                    ProviderClient::new(
+                        &self.default_base_url,
+                        resolve_api_key(&self.default_api_key_env)?,
+                    )
+                })
+                .await?;
+            return client.send(request).await;
+        };
+        match &target.transport {
+            ModelTargetTransport::Http {
+                base_url,
+                api_key_env,
+            } => {
+                let client = ProviderClient::new(base_url, resolve_api_key(api_key_env)?)?;
+                request.llm_request.model = Some(target.model_id.clone());
+                client.send(request).await
+            }
+            ModelTargetTransport::Acp { config } => {
+                let text = crate::acp::run_acp_model_turn(
+                    config,
+                    &request.llm_request,
+                    &self.run_working_dir,
+                )
+                .await?;
+                let mut response = Response {
+                    llm_response: LlmResponse::Agg(text_response(
+                        Some(target.model_id.clone()),
+                        text,
+                    )),
+                    metadata: request.metadata.clone(),
+                    upstream_headers: reqwest::header::HeaderMap::new(),
+                };
+                response.set_served_model(&ModelId::from(target.model_id.clone()));
+                Ok(response)
+            }
+        }
+    }
+}
+
 struct ProviderClient {
     http: reqwest::Client,
     endpoint: String,
@@ -444,9 +662,18 @@ impl ProviderClient {
         if base_url.is_empty() {
             return Err(AgentError::Message("agent base URL is required".into()));
         }
+        let parsed = reqwest::Url::parse(base_url).map_err(|_| {
+            AgentError::Message("agent base URL must be an absolute HTTP(S) URL with a host".into())
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(AgentError::Message(
+                "agent base URL must be an absolute HTTP(S) URL with a host".into(),
+            ));
+        }
         Ok(Self {
             http: reqwest::Client::builder()
                 .timeout(REQUEST_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|error| AgentError::Message(error.to_string()))?,
             endpoint: format!("{base_url}/chat/completions"),
@@ -465,25 +692,34 @@ impl ProviderClient {
         if let Some(api_key) = &self.api_key {
             builder = builder.bearer_auth(api_key);
         }
-        let mut response = builder.body(serde_json::to_vec(&body)?).send().await?;
+        let response = builder.body(serde_json::to_vec(&body)?).send().await?;
         let status = response.status();
         let headers = response.headers().clone();
+        let key = self.api_key.as_deref().unwrap_or("");
         if !status.is_success() {
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                let remaining = 4096_usize.saturating_sub(body.len());
-                body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                if body.len() >= 4096 {
-                    break;
+            let bytes =
+                crate::stage::read_response_capped(response, crate::stage::MAX_HTTP_BODY_BYTES)
+                    .await
+                    .map_err(|error| {
+                        AgentError::Message(crate::stage::redact_secrets(&error, &[key]))
+                    })?;
+            let mut excerpt =
+                crate::stage::redact_secrets(&String::from_utf8_lossy(&bytes), &[key]);
+            if excerpt.len() > 4096 {
+                let mut end = 4096;
+                while !excerpt.is_char_boundary(end) {
+                    end -= 1;
                 }
+                excerpt.truncate(end);
             }
-            let excerpt = String::from_utf8_lossy(&body).into_owned();
             return Err(AgentError::Provider {
                 status: status.as_u16(),
                 body: excerpt,
             });
         }
-        let bytes = response.bytes().await?;
+        let bytes = crate::stage::read_response_capped(response, crate::stage::MAX_HTTP_BODY_BYTES)
+            .await
+            .map_err(|error| AgentError::Message(crate::stage::redact_secrets(&error, &[key])))?;
         let value = serde_json::from_slice::<Value>(&bytes)?;
         let aggregate = decode_aggregated_response(&value, WireFormat::OpenAiChat)
             .map_err(|error| AgentError::Message(error.to_string()))?;
@@ -492,5 +728,77 @@ impl ProviderClient {
             metadata: request.metadata.clone(),
             upstream_headers: headers,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: AgentRole, text: impl Into<String>) -> AgentMessage {
+        AgentMessage {
+            role,
+            text: text.into(),
+        }
+    }
+
+    fn role_of(message: &Message) -> Role {
+        message.role
+    }
+
+    fn text_of(message: &Message) -> &str {
+        match &message.content[0] {
+            ContentBlock::Text { text } => text.as_str(),
+            _ => panic!("expected text block"),
+        }
+    }
+
+    #[test]
+    fn bounded_history_messages_preserves_pair_order_and_drops_unmatched() {
+        let history = vec![
+            msg(AgentRole::User, "u1"),
+            msg(AgentRole::Assistant, "a1"),
+            msg(AgentRole::Assistant, "orphan-assistant"),
+            msg(AgentRole::User, "orphan-user"),
+            msg(AgentRole::User, "u2"),
+            msg(AgentRole::Assistant, "a2"),
+            msg(AgentRole::User, "u3"),
+            msg(AgentRole::Assistant, "a3"),
+            msg(AgentRole::User, "trailing-unmatched-user"),
+        ];
+        let out = bounded_history_messages(&history);
+        let roles: Vec<Role> = out.iter().map(role_of).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::User,
+                Role::Assistant,
+                Role::User,
+                Role::Assistant,
+                Role::User,
+                Role::Assistant
+            ]
+        );
+        let texts: Vec<&str> = out.iter().map(text_of).collect();
+        assert_eq!(texts, vec!["u1", "a1", "u2", "a2", "u3", "a3"]);
+    }
+
+    #[test]
+    fn bounded_history_messages_enforces_pair_budget_without_splitting_turns() {
+        let history = vec![
+            msg(AgentRole::User, format!("u-old-{}", "x".repeat(40_000))),
+            msg(
+                AgentRole::Assistant,
+                format!("a-old-{}", "y".repeat(40_000)),
+            ),
+            msg(AgentRole::User, "u-recent"),
+            msg(AgentRole::Assistant, "a-recent"),
+        ];
+        let out = bounded_history_messages(&history);
+        assert_eq!(out.len(), 2);
+        assert_eq!(role_of(&out[0]), Role::User);
+        assert_eq!(role_of(&out[1]), Role::Assistant);
+        assert_eq!(text_of(&out[0]), "u-recent");
+        assert_eq!(text_of(&out[1]), "a-recent");
     }
 }

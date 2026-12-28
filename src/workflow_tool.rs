@@ -55,6 +55,10 @@ pub fn resolve(
             source_path.display()
         )
     })?;
+    let working_dir = source_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     crate::run::validate_callable(&workflow).map_err(|error| {
         format!(
             "workflow tool {} rejected {}: {error}",
@@ -62,10 +66,13 @@ pub fn resolve(
             source_path.display()
         )
     })?;
-    let working_dir = source_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    crate::run::validate_configuration(&workflow, &working_dir).map_err(|error| {
+        format!(
+            "workflow tool {} rejected {}: {error}",
+            definition.name,
+            source_path.display()
+        )
+    })?;
     Ok(ResolvedWorkflow {
         workflow,
         source_path,

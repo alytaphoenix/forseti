@@ -14,7 +14,9 @@ use serde_json::{Value as Json, json};
 use crate::{
     broker::Broker,
     dispatch::{RunServices, ToolDispatcher},
-    external::{DelegateSpec, ExternalRuntime, agent_catalog},
+    external::{
+        DelegateSpec, ExternalRuntime, agent_catalog, is_orchestrator, orchestrator_workers,
+    },
     model::{
         AgentTool, GroupFlow, GroupId, ReviewMode, ReviewRequirements, RunId, StartPolicy, TaskId,
     },
@@ -23,7 +25,8 @@ use crate::{
     task::{TaskRecord, TaskStage},
 };
 
-pub const CONTROL_TOOLS: [&str; 8] = [
+pub const CONTROL_TOOLS: [&str; 9] = [
+    "forseti_orchestrator_workers",
     "forseti_current_tasks",
     "forseti_complete",
     "forseti_fail",
@@ -83,6 +86,28 @@ impl BrokerMcp {
     }
 
     async fn controls(&self, params: CallToolRequestParams) -> Result<CallToolResult, String> {
+        if matches!(
+            params.name.as_ref(),
+            "forseti_orchestrator_workers"
+                | "forseti_delegate"
+                | "forseti_start_tasks"
+                | "forseti_collect_tasks"
+        ) {
+            let run = self
+                .store
+                .load_run(self.config.run_id)
+                .map_err(|error| error.to_string())?;
+            if run.workflow.orchestrator_id().is_some()
+                && !is_orchestrator(&run, &self.config.agent_id)
+            {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "only the orchestrator may control delegation",
+                )]));
+            }
+        }
+        if params.name.as_ref() == "forseti_orchestrator_workers" {
+            return self.orchestrator_workers_result().await;
+        }
         if params.name.as_ref() == "forseti_current_tasks" {
             return self.current_tasks_result().await;
         }
@@ -249,6 +274,40 @@ impl BrokerMcp {
         Ok(result)
     }
 
+    async fn orchestrator_workers_result(&self) -> Result<CallToolResult, String> {
+        let run = self
+            .store
+            .load_run(self.config.run_id)
+            .map_err(|error| error.to_string())?;
+        if !is_orchestrator(&run, &self.config.agent_id) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "only the orchestrator may control delegation",
+            )]));
+        }
+        let mut workers = orchestrator_workers(&run).map_err(|error| error.to_string())?;
+        workers.sort_by(|left, right| left.agent_id.cmp(&right.agent_id));
+        let catalog = agent_catalog(&run).map_err(|error| error.to_string())?;
+        let workers = workers
+            .into_iter()
+            .map(|worker| {
+                let mut tools = catalog
+                    .get(&worker.agent_id)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|tool| tool.name().to_owned())
+                    .collect::<Vec<_>>();
+                tools.sort();
+                json!({
+                    "agent_id": worker.agent_id,
+                    "instructions": worker.instructions,
+                    "tools": tools,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(CallToolResult::structured(json!({ "workers": workers })))
+    }
+
     fn owned_task(&self, task_id: TaskId) -> Result<TaskRecord, String> {
         let task = self
             .store
@@ -270,7 +329,12 @@ impl BrokerMcp {
             .into_iter()
             .map(agent_tool)
             .collect::<Result<Vec<_>, _>>()?;
-        tools.extend(control_tools());
+        let orchestrator = is_orchestrator(&run, &self.config.agent_id);
+        tools.extend(
+            control_tools().into_iter().filter(|tool| {
+                tool.name.as_ref() != "forseti_orchestrator_workers" || orchestrator
+            }),
+        );
         tools.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(tools)
     }
@@ -372,6 +436,11 @@ fn agent_tool(tool: AgentTool) -> Result<Tool, McpError> {
 
 fn control_tools() -> Vec<Tool> {
     let definitions = [
+        (
+            "forseti_orchestrator_workers",
+            "List disconnected external workers and their connected tools.",
+            json!({"type":"object","properties":{},"additionalProperties":false}),
+        ),
         (
             "forseti_current_tasks",
             "List active tasks, inputs, messages, and review state for this agent.",

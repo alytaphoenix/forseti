@@ -1,0 +1,12 @@
+{
+  "name": "forseti-pi",
+  "version": "0.1.0",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "pi": {
+    "extensions": ["./index.js"]
+  }
+}

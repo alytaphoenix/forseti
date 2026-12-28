@@ -12,7 +12,7 @@ use forseti::{
     review::{DiffSide, ReviewAnchor, ReviewStatus},
     run::Runner,
     store::{RunLifecycle, Store},
-    task::{MessageAuthor, TaskStage, send_user_message},
+    task::{GroupRecord, MessageAuthor, TaskRecord, TaskStage, send_user_message},
 };
 
 fn policy() -> WorkflowPolicy {
@@ -697,4 +697,231 @@ async fn cancel_marks_nested_tasks_and_groups() {
     );
     tokio::time::sleep(Duration::from_millis(10)).await;
     let _: TaskId = a.id;
+}
+
+#[tokio::test]
+async fn atomic_group_insert_enforces_budget_and_repairs_missing_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("runtime.redb")).unwrap();
+    let run = store
+        .create_run(None, dir.path().to_path_buf(), Workflow::default(), None)
+        .unwrap();
+    let mut group = GroupRecord::new(
+        run.id,
+        None,
+        None,
+        "first".into(),
+        GroupFlow::Parallel,
+        StartPolicy::Immediate,
+    );
+    let task = TaskRecord::new(
+        group.id,
+        run.id,
+        None,
+        None,
+        0,
+        "a".into(),
+        "first".into(),
+        "do a".into(),
+        Vec::new(),
+        Vec::new(),
+        ReviewRequirements::default(),
+    );
+    group.member_task_ids.push(task.id);
+    let updated = store
+        .insert_group_with_tasks(run.id, run.revision, Some(1), &group, &[task.clone()])
+        .unwrap();
+    assert_eq!(store.list_tasks(run.id).unwrap().len(), 1);
+
+    let mut over_budget = GroupRecord::new(
+        run.id,
+        None,
+        None,
+        "second".into(),
+        GroupFlow::Parallel,
+        StartPolicy::Immediate,
+    );
+    let second = TaskRecord::new(
+        over_budget.id,
+        run.id,
+        None,
+        None,
+        0,
+        "b".into(),
+        "second".into(),
+        "do b".into(),
+        Vec::new(),
+        Vec::new(),
+        ReviewRequirements::default(),
+    );
+    over_budget.member_task_ids.push(second.id);
+    let error = store
+        .insert_group_with_tasks(
+            run.id,
+            updated.revision,
+            Some(1),
+            &over_budget,
+            &[second.clone()],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, forseti::store::StoreError::Invalid(message) if message == "task budget reached")
+    );
+    assert!(store.load_group(over_budget.id).is_err());
+    assert!(store.load_task(second.id).is_err());
+
+    let mut partial = GroupRecord::new(
+        run.id,
+        None,
+        None,
+        "partial".into(),
+        GroupFlow::Parallel,
+        StartPolicy::Immediate,
+    );
+    let repaired = TaskRecord::new(
+        partial.id,
+        run.id,
+        None,
+        None,
+        0,
+        "c".into(),
+        "partial".into(),
+        "do c".into(),
+        Vec::new(),
+        Vec::new(),
+        ReviewRequirements::default(),
+    );
+    partial.member_task_ids.push(repaired.id);
+    store.insert_group(&partial).unwrap();
+    let current = store.load_run(run.id).unwrap();
+    store
+        .insert_group_with_tasks(
+            run.id,
+            current.revision,
+            None,
+            &partial,
+            &[repaired.clone()],
+        )
+        .unwrap();
+    assert_eq!(store.load_task(repaired.id).unwrap().agent_id, "c");
+    assert!(
+        store
+            .load_group(partial.id)
+            .unwrap()
+            .member_task_ids
+            .contains(&repaired.id)
+    );
+}
+
+#[tokio::test]
+async fn concurrent_delegates_cannot_exceed_task_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut workflow = group_workflow(GroupFlow::Parallel);
+    workflow.policy.max_tasks_per_run = 3;
+    let (store, run_id, runtime) = start(workflow, dir.path()).await;
+    let other = ExternalRuntime::new(
+        store.clone(),
+        RunServices {
+            run_id,
+            dispatcher: Arc::new(Broker::new(store.clone())),
+        },
+    );
+    let spec = DelegateSpec {
+        title: "one more".into(),
+        instructions: "do one more".into(),
+        agent_ids: vec!["a".into()],
+        flow: GroupFlow::Parallel,
+        start: StartPolicy::Immediate,
+        reviews: ReviewRequirements::default(),
+    };
+    let (first, second) = tokio::join!(
+        runtime.delegate(run_id, None, spec.clone()),
+        other.delegate(run_id, None, spec)
+    );
+    assert!(first.is_ok() != second.is_ok(), "{first:?} {second:?}");
+    assert_eq!(store.list_tasks(run_id).unwrap().len(), 3);
+    assert_eq!(store.list_groups(run_id).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn recovery_reconciles_partial_cancellation_and_preserves_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, run_id, runtime) = start(group_workflow(GroupFlow::Parallel), dir.path()).await;
+    let task = task_for(&store, run_id, "a").await;
+    let group_id = task.group_id;
+    let call_id = uuid::Uuid::new_v4();
+    let completed_call_id = uuid::Uuid::new_v4();
+    for (id, status) in [
+        (call_id, forseti::store::CallStatus::Running),
+        (completed_call_id, forseti::store::CallStatus::Succeeded),
+    ] {
+        store
+            .insert_call(&forseti::store::CallRecord {
+                format_version: 1,
+                id,
+                run_id,
+                task_id: Some(task.id),
+                node_id: None,
+                agent_id: "a".into(),
+                tool: CommandTool::default().into(),
+                arguments: serde_json::json!({}),
+                matched_rule_ids: Vec::new(),
+                status,
+                owner_id: None,
+                heartbeat_at_ms: Some(forseti::task::now_ms()),
+                result: None,
+            })
+            .unwrap();
+    }
+    store
+        .insert_approval(&forseti::store::ApprovalRecord {
+            format_version: 1,
+            revision: 1,
+            id: uuid::Uuid::new_v4(),
+            run_id,
+            call_id,
+            status: forseti::store::ApprovalStatus::Pending,
+            created_at_ms: forseti::task::now_ms(),
+            resolved_at_ms: None,
+        })
+        .unwrap();
+    let current = store.load_run(run_id).unwrap();
+    store
+        .update_run(run_id, current.revision, |run| {
+            run.lifecycle = RunLifecycle::Cancelled;
+            Ok(())
+        })
+        .unwrap();
+    runtime.recover(run_id).unwrap();
+    assert!(
+        store
+            .list_tasks(run_id)
+            .unwrap()
+            .iter()
+            .all(|task| task.stage == TaskStage::Cancelled)
+    );
+    assert_eq!(
+        store.load_group(group_id).unwrap().status,
+        forseti::task::GroupStatus::Cancelled
+    );
+    assert_eq!(
+        store.load_call(call_id).unwrap().status,
+        forseti::store::CallStatus::Cancelled
+    );
+    assert_eq!(
+        store.load_call(completed_call_id).unwrap().status,
+        forseti::store::CallStatus::Succeeded
+    );
+    assert_eq!(
+        store
+            .load_approval(store.list_approvals(run_id).unwrap()[0].id)
+            .unwrap()
+            .status,
+        forseti::store::ApprovalStatus::Cancelled
+    );
+    runtime.cancel(run_id).await.unwrap();
+    assert_eq!(
+        store.load_call(completed_call_id).unwrap().status,
+        forseti::store::CallStatus::Succeeded
+    );
 }

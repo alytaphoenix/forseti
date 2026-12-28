@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use forseti::{
     broker::Broker,
     dispatch::RunServices,
-    external::{ExternalRuntime, PumpResult},
+    external::{ExternalError, ExternalRuntime, PumpResult},
     model::{
         AgentDefinition, AgentMode, AgentTool, BinaryValue, CodeStageDefinition, CommandTool,
         DefaultEffect, EndDefinition, ImageValue, NodeKind, Point, PortId, Rect, ReviewMode,
@@ -35,6 +35,7 @@ async fn reopening_store_recovers_pending_review_and_graph() {
         NodeKind::Agent(AgentDefinition {
             agent_id: "researcher".into(),
             mode: AgentMode::External,
+            acp: None,
             reviews: ReviewRequirements {
                 plan: ReviewMode::Required,
                 diff: ReviewMode::Off,
@@ -435,4 +436,353 @@ async fn sectioned_run_recovers_without_repeating_blocks() {
         vec!["draft", "review", "ship"],
         "each block ran exactly once, upstream section before downstream"
     );
+}
+
+async fn delayed_stage_runtime(
+    dir: &std::path::Path,
+) -> (
+    Arc<Store>,
+    forseti::model::RunId,
+    forseti::model::NodeId,
+    ExternalRuntime,
+    std::path::PathBuf,
+) {
+    let marker = dir.join("stage-started");
+    let mut workflow = Workflow::default();
+    let chat = workflow.add_node(NodeKind::Chat { text: "go".into() }, Point::default(), None);
+    let stage = workflow.add_node(
+        NodeKind::CodeStage(CodeStageDefinition {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf started > \"$1\"; /bin/sleep 5".into(),
+                "sh".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            timeout_secs: 10,
+            ..CodeStageDefinition::default()
+        }),
+        Point { x: 200.0, y: 0.0 },
+        None,
+    );
+    let output = workflow.add_node(NodeKind::TextOutput, Point { x: 400.0, y: 0.0 }, None);
+    workflow
+        .connect(chat, PortId::Out, stage, PortId::In)
+        .unwrap();
+    workflow
+        .connect(stage, PortId::Out, output, PortId::In)
+        .unwrap();
+    let store = Store::open(dir.join("runtime.redb")).unwrap();
+    let runner = Runner::new(workflow.clone(), dir.to_path_buf()).unwrap();
+    let run = store
+        .create_run(None, dir.to_path_buf(), workflow, Some(runner))
+        .unwrap();
+    let runtime = ExternalRuntime::new(
+        store.clone(),
+        RunServices {
+            run_id: run.id,
+            dispatcher: Arc::new(Broker::new(store.clone())),
+        },
+    );
+    (store, run.id, stage, runtime, marker)
+}
+
+async fn wait_for_stage(marker: &std::path::Path) {
+    for _ in 0..100 {
+        if marker.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("delayed stage did not start");
+}
+
+#[tokio::test]
+async fn stale_lease_owner_cannot_publish_delayed_stage_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, run_id, stage, runtime, marker) = delayed_stage_runtime(dir.path()).await;
+    let handle = tokio::spawn(async move { runtime.pump(run_id).await });
+    wait_for_stage(&marker).await;
+    let current = store.load_run(run_id).unwrap();
+    store
+        .update_run(run_id, current.revision, |run| {
+            run.lease_owner = Some(uuid::Uuid::new_v4());
+            run.lease_until_ms = now_ms().saturating_add(60_000);
+            Ok(())
+        })
+        .unwrap();
+    let result = handle.await.unwrap();
+    assert!(matches!(result, Err(ExternalError::Conflict)));
+    let stored = store.load_run(run_id).unwrap();
+    assert_ne!(
+        stored
+            .external_runner
+            .as_ref()
+            .and_then(|runner| runner.node_run(stage))
+            .map(|node| node.status),
+        Some(NodeStatus::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_delayed_stage_publishes_no_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, run_id, stage, runtime, marker) = delayed_stage_runtime(dir.path()).await;
+    let canceller = ExternalRuntime::new(
+        store.clone(),
+        RunServices {
+            run_id,
+            dispatcher: Arc::new(Broker::new(store.clone())),
+        },
+    );
+    let handle = tokio::spawn(async move { runtime.pump(run_id).await });
+    wait_for_stage(&marker).await;
+    canceller.cancel(run_id).await.unwrap();
+    let result = handle.await.unwrap();
+    assert!(matches!(
+        result,
+        Ok(PumpResult::Finished(RunLifecycle::Cancelled))
+    ));
+    let stored = store.load_run(run_id).unwrap();
+    assert_ne!(
+        stored
+            .external_runner
+            .as_ref()
+            .and_then(|runner| runner.node_run(stage))
+            .map(|node| node.status),
+        Some(NodeStatus::Succeeded)
+    );
+}
+
+#[test]
+fn dock_session_configs_and_conversation_survive_reopen_and_empty_db() {
+    use forseti::model::{AgentSessionId, DockSessionConfig, DockView};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workflow_path = dir.path().join("with-dock.forseti.json");
+    let mut workflow = Workflow::default();
+    let agent_node = workflow.add_node(
+        NodeKind::Agent(AgentDefinition {
+            agent_id: "dock-persist".into(),
+            mode: AgentMode::Embedded,
+            ..AgentDefinition::default()
+        }),
+        Point::default(),
+        Some("Dock Agent"),
+    );
+    let session_id = AgentSessionId(uuid::Uuid::new_v4());
+    workflow.agent_sessions = vec![DockSessionConfig {
+        id: session_id,
+        name: "Persistent Helper".into(),
+        agent_node,
+        view: DockView::Terminal,
+    }];
+    forseti::files::save_workflow(&workflow_path, &workflow).expect("save workflow");
+
+    let db_path = dir.path().join("dock.redb");
+    let conversation_id = {
+        let store = Store::open(&db_path).expect("open store");
+        let first = store
+            .create_dock_conversation(session_id, Some(workflow_path.clone()), "Persistent Helper")
+            .expect("create dock conversation");
+        let second = store
+            .create_dock_conversation(session_id, Some(workflow_path.clone()), "Persistent Helper")
+            .expect("idempotent dock conversation");
+        assert_eq!(first.id, second.id);
+        store
+            .append_message(
+                first.id,
+                first.revision,
+                forseti::conversation::ConversationMessage {
+                    author: MessageAuthor::User,
+                    body: "remember this turn".into(),
+                    timestamp_ms: now_ms(),
+                    run_id: forseti::model::RunId(uuid::Uuid::new_v4()),
+                    node_id: None,
+                    attachments: Vec::new(),
+                },
+            )
+            .expect("append user message");
+        first.id
+    };
+
+    let loaded_workflow = forseti::files::load_workflow(&workflow_path).expect("reload workflow");
+    assert_eq!(loaded_workflow.agent_sessions, workflow.agent_sessions);
+    let reopened = Store::open(&db_path).expect("reopen store");
+    let ids = std::collections::BTreeSet::from([session_id]);
+    let map = reopened
+        .dock_conversations(&ids)
+        .expect("dock conversations map");
+    assert_eq!(map.len(), 1);
+    assert_eq!(map[&session_id].id, conversation_id);
+    assert_eq!(map[&session_id].messages.len(), 1);
+    assert_eq!(map[&session_id].messages[0].body, "remember this turn");
+    drop(reopened);
+
+    let empty_store = Store::open(dir.path().join("empty.redb")).expect("empty store");
+    assert!(empty_store.dock_conversations(&ids).unwrap().is_empty());
+    let fresh = empty_store
+        .create_dock_conversation(session_id, Some(workflow_path.clone()), "Persistent Helper")
+        .expect("create against empty db");
+    assert_eq!(fresh.messages.len(), 0);
+    assert_eq!(
+        fresh.id, conversation_id,
+        "conversation id is deterministic per session"
+    );
+}
+
+#[tokio::test]
+async fn persisted_pending_human_gate_claim_survives_reopen() {
+    use forseti::model::NotificationSettings;
+    use forseti::notify::{NotificationEvent, deliver_notification};
+    use std::io::{Read, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gate-claims.redb");
+    let mut workflow = Workflow::default();
+    workflow.policy = WorkflowPolicy {
+        default_effect: DefaultEffect::Allow,
+        ..WorkflowPolicy::default()
+    };
+    let start = workflow.add_node(
+        NodeKind::Start(StartDefinition {
+            source: forseti::model::StartSource::Chat,
+            inputs: vec![forseti::model::StartInput {
+                kind: forseti::model::StartInputKind::Text,
+                name: "input".into(),
+                required: true,
+            }],
+        }),
+        Point::default(),
+        Some("Start"),
+    );
+    let gate = workflow.add_node(
+        NodeKind::HumanGate {
+            instructions: "Approve after restart".into(),
+            parameters: Vec::new(),
+        },
+        Point { x: 200.0, y: 0.0 },
+        Some("Gate"),
+    );
+    let end = workflow.add_node(
+        NodeKind::End(EndDefinition {
+            target: forseti::model::EndTarget::Chat,
+        }),
+        Point { x: 400.0, y: 0.0 },
+        None,
+    );
+    workflow
+        .connect(start, PortId::Out, gate, PortId::In)
+        .unwrap();
+    workflow
+        .connect(gate, PortId::Approved, end, PortId::In)
+        .unwrap();
+
+    let mut runner = Runner::new_with_inputs(
+        workflow.clone(),
+        dir.path().to_path_buf(),
+        forseti::model::StartValues {
+            text: Some("go".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let broker_store = Store::open(dir.path().join("broker.redb")).unwrap();
+    let services = RunServices {
+        run_id: forseti::model::RunId(uuid::Uuid::new_v4()),
+        dispatcher: Arc::new(Broker::new(broker_store)),
+    };
+    runner.next_step(&services);
+    let mut emitted = BTreeMap::new();
+    emitted.insert(PortId::Out, vec![Arc::new(Value::Text("go".into()))]);
+    runner.complete(
+        start,
+        Ok(forseti::run::NodeOutput {
+            emitted,
+            ..Default::default()
+        }),
+    );
+    let _ = runner.next_step(&services);
+    assert!(
+        runner.pending_human().is_some(),
+        "runner parked at human gate"
+    );
+
+    let (claim_key, run_id) = {
+        let store = Store::open(&db_path).expect("store");
+        let record = store
+            .create_run(
+                Some(dir.path().join("gate.forseti.json")),
+                dir.path().to_path_buf(),
+                workflow,
+                Some(runner),
+            )
+            .expect("persist run");
+        let stored = store.load_run(record.id).expect("load run");
+        let pending = stored
+            .external_runner
+            .as_ref()
+            .unwrap()
+            .pending_human()
+            .unwrap()
+            .clone();
+        let (key, _event) = NotificationEvent::for_human_gate(&stored, &pending);
+        assert!(store.claim_notification(&key, 1000).expect("initial claim"));
+        (key, record.id)
+    };
+
+    let reopened = Store::open(&db_path).expect("reopen");
+    let stored = reopened.load_run(run_id).expect("load after reopen");
+    let pending = stored
+        .external_runner
+        .as_ref()
+        .unwrap()
+        .pending_human()
+        .unwrap()
+        .clone();
+    assert_eq!(pending.node_id, gate);
+    let (recomputed_key, event) = NotificationEvent::for_human_gate(&stored, &pending);
+    assert_eq!(recomputed_key, claim_key);
+    assert!(
+        !reopened.claim_notification(&claim_key, 2000).unwrap(),
+        "duplicate claim refused after reopen"
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept one");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .ok();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let request = String::from_utf8_lossy(&buf[..n]).to_string();
+        let _ = tx.send(request);
+        let body = "{}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+    });
+    let settings = NotificationSettings {
+        system: false,
+        webhook_url: Some(format!("http://{addr}/hook")),
+        webhook_token_env: None,
+    };
+    let new_key = format!("{}:new", claim_key);
+    assert!(reopened.claim_notification(&new_key, 3000).unwrap());
+    deliver_notification(&settings, &event)
+        .await
+        .expect("deliver new gate");
+    let received = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("one request received");
+    assert!(received.starts_with("POST /hook"));
+    server
+        .join()
+        .expect("server thread exits after one request");
+    drop(reopened);
 }

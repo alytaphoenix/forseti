@@ -38,4 +38,7 @@ pub struct ConversationRecord {
     pub created_at_ms: u64,
     pub revision: u64,
     pub messages: Vec<ConversationMessage>,
+    /// Durable identity of the workflow's dock session that owns this thread.
+    #[serde(default)]
+    pub dock_session: Option<crate::model::AgentSessionId>,
 }

@@ -969,3 +969,96 @@ async fn workflow_tool_passes_typed_start_values() {
         "refused calls must not start child runs"
     );
 }
+
+#[tokio::test]
+async fn workflow_tool_rejects_invalid_child_stage_and_decision_before_run() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut timeout_child = Workflow::default();
+    let input = timeout_child.add_node(
+        NodeKind::Start(StartDefinition::default()),
+        Point::default(),
+        None,
+    );
+    let stage = timeout_child.add_node(
+        NodeKind::CodeStage(CodeStageDefinition {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "cat".into()],
+            timeout_secs: 0,
+            ..CodeStageDefinition::default()
+        }),
+        Point { x: 160.0, y: 0.0 },
+        None,
+    );
+    let output = timeout_child.add_node(
+        NodeKind::End(EndDefinition::default()),
+        Point { x: 320.0, y: 0.0 },
+        None,
+    );
+    timeout_child
+        .connect(input, PortId::Out, stage, PortId::In)
+        .unwrap();
+    timeout_child
+        .connect(stage, PortId::Out, output, PortId::In)
+        .unwrap();
+
+    let mut decision_child = Workflow::default();
+    let input = decision_child.add_node(
+        NodeKind::Start(StartDefinition::default()),
+        Point::default(),
+        None,
+    );
+    let mut decision = forseti::model::DecisionDefinition::default();
+    decision.fallback = "missing-option".into();
+    let branch = decision_child.add_node(
+        NodeKind::Decision(decision),
+        Point { x: 160.0, y: 0.0 },
+        None,
+    );
+    let output = decision_child.add_node(
+        NodeKind::End(EndDefinition::default()),
+        Point { x: 320.0, y: 0.0 },
+        None,
+    );
+    decision_child
+        .connect(input, PortId::Out, branch, PortId::In)
+        .unwrap();
+    decision_child
+        .connect(branch, PortId::Branch(0), output, PortId::In)
+        .unwrap();
+
+    for (case, child, expected) in [
+        (
+            "timeout",
+            timeout_child,
+            "stage timeout must be between 1 and 300 seconds",
+        ),
+        (
+            "decision",
+            decision_child,
+            "decision fallback names an unknown option",
+        ),
+    ] {
+        let case_dir = dir.path().join(case);
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let path = case_dir.join("child.forseti.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&child).unwrap()).unwrap();
+        let (store, run_id) = start_parent(parent_workflow(&path, true), None, &case_dir).await;
+        let task = active_task(&store, run_id).await;
+        let broker = Broker::new(store.clone());
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            broker.dispatch(invocation(
+                run_id,
+                &task,
+                workflow_tool(&path),
+                serde_json::json!({"input": "payload"}),
+            )),
+        )
+        .await
+        .expect("validation error call settles");
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains(expected), "{}", result.content);
+        assert_eq!(child_runs(&store, run_id).len(), 0);
+    }
+}

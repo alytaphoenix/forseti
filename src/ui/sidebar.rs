@@ -4,126 +4,117 @@ use iced::{
 };
 
 use crate::{
-    app::{Forseti, Message},
+    app::{Forseti, Message, SidebarSection},
     model::{NodeKind, SectionId},
     ui::style,
 };
 
 pub fn view(app: &Forseti) -> Element<'_, Message> {
+    match app.sidebar_section {
+        SidebarSection::Blocks => blocks(app),
+        SidebarSection::Outline => outline(app),
+    }
+}
+
+fn blocks(app: &Forseti) -> Element<'_, Message> {
     let favorites = app.library.favorites();
+    let query = app.sidebar_search.trim().to_lowercase();
     let mut content = column![
-        column![
-            text("Library")
-                .size(style::TEXT_PANEL_TITLE)
-                .font(style::semibold())
-                .color(style::TEXT),
-            text("Reusable building blocks")
-                .size(style::TEXT_SECONDARY)
-                .color(style::TEXT_DIM),
-        ]
-        .spacing(style::SPACE_XS),
-        button(text("Open Library").size(style::TEXT_BODY))
+        button(text("Browse all blocks").size(style::TEXT_BODY))
             .width(Length::Fill)
-            .padding(style::BUTTON_PADDING)
+            .padding(style::COMPACT_PADDING)
             .style(style::secondary_button)
-            .on_press(Message::OpenLibrary),
-        style::section_title("outline"),
-        outline(app),
-        style::section_title("favorites"),
+            .on_press(Message::OpenLibraryCategory(None)),
+        style::field("Search favorites", &app.sidebar_search)
+            .width(Length::Fill)
+            .on_input(Message::SidebarSearch),
+        style::field_label("Favorites"),
     ]
-    .spacing(style::SPACE_LG)
+    .spacing(style::SPACE_SM)
     .width(Length::Fill);
 
-    if favorites.is_empty() {
+    let mut shown = 0;
+    for template in favorites {
+        if !query.is_empty() && !template.name.to_lowercase().contains(&query) {
+            continue;
+        }
+        shown += 1;
+        let id = template.id.clone();
+        let add_id = id.clone();
+        content = content.push(
+            container(
+                column![
+                    button(
+                        text(template.name.clone())
+                            .size(style::TEXT_BODY)
+                            .color(style::TEXT)
+                            .width(Length::Fill),
+                    )
+                    .padding(0)
+                    .style(style::ghost_button)
+                    .on_press(Message::AddTemplate(add_id)),
+                    row![
+                        style::kind_badge(template.blueprint.kind.template_category()),
+                        space().width(Length::Fill),
+                        style::compact_pill(
+                            "Add",
+                            style::secondary_button,
+                            Some(Message::AddTemplate(id.clone())),
+                        ),
+                        style::compact_pill(
+                            "Unpin",
+                            style::ghost_button,
+                            Some(Message::LibraryUnpin(id)),
+                        ),
+                    ]
+                    .spacing(style::SPACE_XS)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(style::SPACE_XS),
+            )
+            .padding(style::SPACE_SM)
+            .width(Length::Fill)
+            .style(style::card_style),
+        );
+    }
+    if shown == 0 {
         content = content.push(style::empty_state(
             "No favorites yet",
             "Pin templates from the Library",
         ));
-    } else {
-        for template in favorites {
-            let id = template.id.clone();
-            let add_id = id.clone();
-            content = content.push(
-                container(
-                    column![
-                        button(
-                            container(
-                                text(template.name.clone())
-                                    .size(style::TEXT_BODY)
-                                    .font(style::semibold())
-                                    .color(style::TEXT)
-                                    .width(Length::Fill)
-                            )
-                            .width(Length::Fill)
-                        )
-                        .padding(0)
-                        .style(style::ghost_button)
-                        .on_press(Message::AddTemplate(add_id)),
-                        row![style::kind_badge(
-                            template.blueprint.kind.template_category()
-                        ),]
-                        .spacing(style::SPACE_SM),
-                        row![
-                            style::compact_pill(
-                                "Add",
-                                style::secondary_button,
-                                Some(Message::AddTemplate(id.clone()))
-                            ),
-                            style::compact_pill(
-                                "Unpin",
-                                style::ghost_button,
-                                Some(Message::LibraryUnpin(id))
-                            ),
-                            space().width(Length::Fill),
-                        ]
-                        .spacing(style::SPACE_SM)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(style::SPACE_SM),
-                )
-                .padding(style::SPACE_MD)
-                .width(Length::Fill)
-                .style(style::card_style),
-            );
-        }
     }
-
-    container(
-        scrollable(content.padding(style::SPACE_LG))
-            .direction(style::scrollable_direction())
-            .style(style::scrollable_style),
-    )
-    .width(Length::Fixed(style::SIDEBAR_WIDTH))
-    .height(Length::Fill)
-    .style(style::panel_style)
-    .into()
+    scrollable(content)
+        .direction(style::scrollable_direction())
+        .style(style::scrollable_style)
+        .height(Length::Fill)
+        .into()
 }
 
-/// The workflow as the runner will walk it: every section as one group of
-/// blocks, unsectioned blocks under "Other blocks".
 fn outline(app: &Forseti) -> Element<'_, Message> {
     let order = app
+        .active_tab()
         .workflow
         .section_aware_order()
-        .unwrap_or_else(|_| app.workflow.nodes.keys().copied().collect());
+        .unwrap_or_else(|_| app.active_tab().workflow.nodes.keys().copied().collect());
     if order.is_empty() {
-        return style::empty_state("Empty canvas", "Add a Start block to begin.");
+        return style::empty_state("Empty workflow", "Add blocks or use the agent starter.");
     }
-    let mut outline = column![].spacing(style::SPACE_XS).width(Length::Fill);
+    let mut items = column![].spacing(style::SPACE_XS).width(Length::Fill);
     let mut group: Option<SectionId> = None;
     let mut grouped = false;
     for id in order {
-        let Some(node) = app.workflow.nodes.get(&id) else {
+        let Some(node) = app.active_tab().workflow.nodes.get(&id) else {
             continue;
         };
-        let section = app.workflow.section_of(id);
+        let section = app.active_tab().workflow.section_of(id);
         if !grouped || section != group {
             grouped = true;
             group = section;
-            let frame = section.and_then(|id| app.workflow.sections.get(&id));
+            let frame = section.and_then(|id| app.active_tab().workflow.sections.get(&id));
             let color = frame
                 .and_then(|frame| {
-                    app.runner
+                    app.active_tab()
+                        .runner
                         .as_ref()
                         .map(|runner| style::section_status_color(runner.section_status(frame.id)))
                 })
@@ -131,7 +122,7 @@ fn outline(app: &Forseti) -> Element<'_, Message> {
             let label = frame
                 .map(|frame| frame.name.clone())
                 .unwrap_or_else(|| "Other blocks".to_owned());
-            outline = outline.push(
+            items = items.push(
                 button(
                     row![
                         style::dot(color, 7.0),
@@ -152,7 +143,7 @@ fn outline(app: &Forseti) -> Element<'_, Message> {
             NodeKind::Start(_) | NodeKind::End(_) => node.kind.kind_label(),
             _ => "",
         };
-        outline = outline.push(
+        items = items.push(
             row![
                 space().width(style::SPACE_MD),
                 button(
@@ -167,15 +158,19 @@ fn outline(app: &Forseti) -> Element<'_, Message> {
                             .color(style::TEXT_DIM),
                     ]
                     .spacing(style::SPACE_SM)
-                    .align_y(Alignment::Center)
+                    .align_y(Alignment::Center),
                 )
                 .padding([2.0, style::SPACE_XS])
                 .style(style::ghost_button)
-                .on_press_maybe((!app.run_active()).then_some(Message::CanvasSelectNode(id))),
+                .on_press_maybe((!app.run_active()).then_some(Message::CanvasSelectNode(id)),),
             ]
             .spacing(style::SPACE_XS)
             .width(Length::Fill),
         );
     }
-    outline.into()
+    scrollable(items)
+        .direction(style::scrollable_direction())
+        .style(style::scrollable_style)
+        .height(Length::Fill)
+        .into()
 }

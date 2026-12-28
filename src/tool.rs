@@ -11,6 +11,7 @@ use tokio::process::Command;
 use crate::model::{AgentTool, CommandTool};
 
 pub const OUTPUT_CAP_BYTES: usize = 65_536;
+pub const MAX_TOOL_ARGUMENT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandResult {
@@ -52,10 +53,22 @@ pub fn validate_tool(tool: &CommandTool) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_argument_size(arguments: &Value) -> Result<(), String> {
+    let serialized = serde_json::to_vec(arguments)
+        .map_err(|error| format!("could not serialize tool arguments: {error}"))?;
+    if serialized.len() > MAX_TOOL_ARGUMENT_BYTES {
+        return Err(format!(
+            "invalid tool arguments: serialized arguments exceed {MAX_TOOL_ARGUMENT_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_arguments(tool: &CommandTool, arguments: &Value) -> Result<(), String> {
     if !arguments.is_object() {
         return Err("tool arguments must be a JSON object".into());
     }
+    validate_argument_size(arguments)?;
     let validator = jsonschema::validator_for(&tool.parameters)
         .map_err(|error| format!("invalid JSON Schema: {error}"))?;
     validator
@@ -87,6 +100,7 @@ pub fn validate_agent_tool_arguments(tool: &AgentTool, arguments: &Value) -> Res
     if !arguments.is_object() {
         return Err("tool arguments must be a JSON object".into());
     }
+    validate_argument_size(arguments)?;
     let validator = jsonschema::validator_for(tool.parameters())
         .map_err(|error| format!("invalid JSON Schema: {error}"))?;
     validator
@@ -162,6 +176,8 @@ pub async fn run_process(
     stdin_data: Vec<u8>,
 ) -> Result<ProcessOutput, String> {
     let mut command = Command::new(program);
+    #[cfg(unix)]
+    command.process_group(0);
     command
         .args(args)
         .current_dir(working_dir)
@@ -175,78 +191,126 @@ pub async fn run_process(
     };
 
     let pid = child.id();
+    let mut cleanup = ProcessCleanup { pid, armed: true };
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let write_task = tokio::spawn(async move {
+    let mut write_task = tokio::spawn(async move {
         if let Some(mut stdin) = stdin.take() {
             let _ = stdin.write_all(&stdin_data).await;
             let _ = stdin.shutdown().await;
         }
     });
-    let (output_tx, mut output_rx) = tokio::sync::mpsc::unbounded_channel();
-    if let Some(stdout) = stdout {
-        let sender = output_tx.clone();
-        tokio::spawn(async move {
-            let _ = sender.send(StreamOutput::Stdout(read_capped(stdout).await));
-        });
-    }
-    if let Some(stderr) = stderr {
-        let sender = output_tx.clone();
-        tokio::spawn(async move {
-            let _ = sender.send(StreamOutput::Stderr(read_capped(stderr).await));
-        });
-    }
-    drop(output_tx);
+    let mut stdout_task = tokio::spawn(async move {
+        let mut output = match stdout {
+            Some(reader) => read_capped(reader).await,
+            None => CapturedOutput::default(),
+        };
+        if let Some(error) = output.error.take() {
+            output.error = Some(format!("stdout read failed: {error}"));
+        }
+        output
+    });
+    let mut stderr_task = tokio::spawn(async move {
+        let mut output = match stderr {
+            Some(reader) => read_capped(reader).await,
+            None => CapturedOutput::default(),
+        };
+        if let Some(error) = output.error.take() {
+            output.error = Some(format!("stderr read failed: {error}"));
+        }
+        output
+    });
 
-    let mut child_wait = std::pin::pin!(child.wait());
+    let mut child_wait = Box::pin(child.wait());
     let mut timeout = std::pin::pin!(tokio::time::sleep(Duration::from_secs(timeout_secs)));
     let mut status = None;
     let mut timed_out = false;
     let mut overflow_detected = false;
+    let mut read_error = None;
     let mut stdout_result: Option<CapturedOutput> = None;
     let mut stderr_result: Option<CapturedOutput> = None;
+    let mut stopping = false;
 
-    loop {
+    while !stopping {
         tokio::select! {
+            result = &mut stdout_task, if stdout_result.is_none() => {
+                let output = reader_task_result(result, "stdout");
+                overflow_detected |= output.overflow;
+                if let Some(error) = output.error.as_ref() {
+                    read_error.get_or_insert_with(|| error.clone());
+                }
+                stdout_result = Some(output);
+                if overflow_detected || read_error.is_some() {
+                    stopping = true;
+                    signal_kill(pid);
+                }
+            }
+            result = &mut stderr_task, if stderr_result.is_none() => {
+                let output = reader_task_result(result, "stderr");
+                overflow_detected |= output.overflow;
+                if let Some(error) = output.error.as_ref() {
+                    read_error.get_or_insert_with(|| error.clone());
+                }
+                stderr_result = Some(output);
+                if overflow_detected || read_error.is_some() {
+                    stopping = true;
+                    signal_kill(pid);
+                }
+            }
             result = &mut child_wait, if status.is_none() => {
                 status = Some(result);
-            }
-            message = output_rx.recv() => {
-                match message {
-                    Some(StreamOutput::Stdout(output)) => {
-                        overflow_detected |= output.overflow;
-                        if output.overflow {
-                            signal_kill(pid);
-                        }
-                        stdout_result = Some(output);
-                    }
-                    Some(StreamOutput::Stderr(output)) => {
-                        overflow_detected |= output.overflow;
-                        if output.overflow {
-                            signal_kill(pid);
-                        }
-                        stderr_result = Some(output);
-                    }
-                    None => {
-                        stdout_result.get_or_insert_with(|| CapturedOutput { data: Vec::new(), overflow: false });
-                        stderr_result.get_or_insert_with(|| CapturedOutput { data: Vec::new(), overflow: false });
-                    }
-                }
+                cleanup.armed = false;
+                signal_kill(pid);
+                stopping = true;
             }
             _ = &mut timeout, if !timed_out => {
                 timed_out = true;
+                stopping = true;
                 signal_kill(pid);
             }
         }
-        let outputs_done = stdout_result.is_some() && stderr_result.is_some();
-        if (status.is_some() || timed_out) && outputs_done {
-            break;
-        }
     }
 
-    let _ = write_task.await;
+    drop(child_wait);
+    if status.is_none() {
+        match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
+            Ok(result) => status = Some(result),
+            Err(_) => {
+                let _ = child.kill().await;
+                status = Some(child.wait().await);
+            }
+        }
+    }
+    cleanup.armed = false;
+
+    if stdout_result.is_none() {
+        stdout_result = Some(finish_reader(&mut stdout_task, "stdout").await);
+    }
+    if stderr_result.is_none() {
+        stderr_result = Some(finish_reader(&mut stderr_task, "stderr").await);
+    }
+    for output in [&mut stdout_result, &mut stderr_result]
+        .into_iter()
+        .flatten()
+    {
+        overflow_detected |= output.overflow;
+        if let Some(error) = output.error.as_ref() {
+            read_error.get_or_insert_with(|| error.clone());
+        }
+    }
+    if overflow_detected {
+        signal_kill(pid);
+    }
+    if tokio::time::timeout(Duration::from_millis(250), &mut write_task)
+        .await
+        .is_err()
+    {
+        write_task.abort();
+        let _ = write_task.await;
+    }
+
     let stdout_bytes = stdout_result.map(|output| output.data).unwrap_or_default();
     let stderr_bytes = stderr_result.map(|output| output.data).unwrap_or_default();
 
@@ -261,6 +325,9 @@ pub async fn run_process(
             "command output exceeded {OUTPUT_CAP_BYTES} bytes per stream; stdout: {}",
             String::from_utf8_lossy(&stdout_bytes)
         ));
+    }
+    if let Some(error) = read_error {
+        return Err(error);
     }
     match status {
         Some(Ok(status)) => Ok(ProcessOutput {
@@ -284,15 +351,51 @@ pub fn exit_description(status: &std::process::ExitStatus) -> String {
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct CapturedOutput {
     data: Vec<u8>,
     overflow: bool,
+    error: Option<String>,
 }
 
-enum StreamOutput {
-    Stdout(CapturedOutput),
-    Stderr(CapturedOutput),
+fn reader_task_result(
+    result: Result<CapturedOutput, tokio::task::JoinError>,
+    stream: &str,
+) -> CapturedOutput {
+    match result {
+        Ok(output) => output,
+        Err(error) => CapturedOutput {
+            error: Some(format!("{stream} read task failed: {error}")),
+            ..CapturedOutput::default()
+        },
+    }
+}
+
+async fn finish_reader(
+    task: &mut tokio::task::JoinHandle<CapturedOutput>,
+    stream: &str,
+) -> CapturedOutput {
+    match tokio::time::timeout(Duration::from_millis(250), &mut *task).await {
+        Ok(result) => reader_task_result(result, stream),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            CapturedOutput::default()
+        }
+    }
+}
+
+struct ProcessCleanup {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl Drop for ProcessCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            signal_kill(self.pid);
+        }
+    }
 }
 
 async fn read_capped(mut reader: impl AsyncReadExt + Unpin) -> CapturedOutput {
@@ -304,6 +407,7 @@ async fn read_capped(mut reader: impl AsyncReadExt + Unpin) -> CapturedOutput {
                 return CapturedOutput {
                     data,
                     overflow: false,
+                    error: None,
                 };
             }
             Ok(read) => {
@@ -313,13 +417,15 @@ async fn read_capped(mut reader: impl AsyncReadExt + Unpin) -> CapturedOutput {
                     return CapturedOutput {
                         data,
                         overflow: true,
+                        error: None,
                     };
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 return CapturedOutput {
                     data,
                     overflow: false,
+                    error: Some(error.to_string()),
                 };
             }
         }
@@ -341,6 +447,7 @@ fn signal_kill(pid: Option<u32>) {
     }
     if let Some(pid) = pid {
         unsafe {
+            kill(-(pid as i32), 9);
             kill(pid as i32, 9);
         }
     }
@@ -519,5 +626,117 @@ exit 0
         assert!(result.is_error, "{result:?}");
         assert!(result.content.contains("exceeded"), "{result:?}");
         assert!(result.content.len() <= OUTPUT_CAP_BYTES + 256);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_background_grandchild_and_reaps_tree() {
+        let root = TempDir::new().expect("tempdir");
+        let script = root.path().join("tree.sh");
+        let child_pid_file = root.path().join("child.pid");
+        let grandchild_pid_file = root.path().join("grandchild.pid");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho $$ > \"$1\"\n/bin/sleep 30 &\necho $! > \"$2\"\nwait\n",
+        )
+        .expect("script");
+        let args = vec![
+            script.to_string_lossy().into_owned(),
+            child_pid_file.to_string_lossy().into_owned(),
+            grandchild_pid_file.to_string_lossy().into_owned(),
+        ];
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            run_process("/bin/sh", &args, root.path(), 1, Vec::new()),
+        )
+        .await
+        .expect("process tree timeout deadline");
+        assert!(result.is_err());
+        assert!(result.err().expect("timeout error").contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let child_pid = std::fs::read_to_string(child_pid_file)
+            .expect("child pid")
+            .trim()
+            .parse::<i32>()
+            .expect("child pid number");
+        let grandchild_pid = std::fs::read_to_string(grandchild_pid_file)
+            .expect("grandchild pid")
+            .trim()
+            .parse::<i32>()
+            .expect("grandchild pid number");
+        for _ in 0..80 {
+            if !process_exists(child_pid) && !process_exists(grandchild_pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!process_exists(child_pid), "child {child_pid} survived");
+        assert!(
+            !process_exists(grandchild_pid),
+            "grandchild {grandchild_pid} survived"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_stderr_is_bounded_and_reported() {
+        let args = vec!["-c".into(), "/usr/bin/yes x >&2".into()];
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_process("/bin/sh", &args, Path::new("/"), 2, Vec::new()),
+        )
+        .await
+        .expect("stderr overflow deadline");
+        assert!(result.is_err());
+        assert!(result.err().expect("overflow error").contains("exceeded"));
+    }
+
+    #[tokio::test]
+    async fn stream_read_errors_are_not_successful_eof() {
+        struct FailingReader;
+        impl tokio::io::AsyncRead for FailingReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _context: &mut std::task::Context<'_>,
+                _buffer: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("injected read failure")))
+            }
+        }
+
+        let output = read_capped(FailingReader).await;
+        assert!(output.error.is_some());
+        assert!(!output.overflow);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_tool_arguments_fail_before_spawning() {
+        let root = TempDir::new().expect("tempdir");
+        let marker = root.path().join("spawned");
+        let mut command = tool(
+            "/bin/sh",
+            vec!["-c".into(), format!("touch '{}'", marker.display())],
+        );
+        command.parameters = serde_json::json!({"type": "object"});
+        let arguments = serde_json::json!({
+            "blob": "x".repeat(MAX_TOOL_ARGUMENT_BYTES + 32)
+        });
+        let error = validate_arguments(&command, &arguments).expect_err("oversize arguments");
+        assert_eq!(
+            error,
+            format!(
+                "invalid tool arguments: serialized arguments exceed {MAX_TOOL_ARGUMENT_BYTES} bytes"
+            )
+        );
+        let result = execute_command(&command, &arguments, root.path()).await;
+        assert!(result.is_error);
+        assert_eq!(result.content, error);
+        assert!(
+            !marker.exists(),
+            "oversized arguments must not spawn a process"
+        );
     }
 }

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "forseti": {
+      "command": "forseti-mcp",
+      "args": ["--database", "${FORSETI_DATABASE}", "--run-id", "${FORSETI_RUN_ID}", "--agent-id", "${FORSETI_AGENT_ID}"]
+    }
+  }
+}

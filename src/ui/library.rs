@@ -1,6 +1,6 @@
 use iced::{
     Alignment, Element, Length,
-    widget::{button, column, container, row, scrollable, space, text},
+    widget::{button, column, container, row, space, text},
 };
 
 use crate::{
@@ -8,26 +8,14 @@ use crate::{
     ui::style,
 };
 
-const MODAL_WIDTH: f32 = 840.0;
-const MODAL_HEIGHT: f32 = 640.0;
-
 pub fn view(app: &Forseti) -> Element<'_, Message> {
-    let categories = [
-        "Input", "Agent", "Tool", "Logic", "Control", "Pipeline", "Output",
-    ];
-    let mut filters = row![].spacing(style::SPACE_SM);
-    filters = filters.push(filter_pill(
-        "All",
-        app.library_category.is_none(),
-        Message::LibraryCategory(None),
-    ));
-    for category in categories {
-        filters = filters.push(filter_pill(
-            category,
-            app.library_category.as_deref() == Some(category),
-            Message::LibraryCategory(Some(category.into())),
-        ));
-    }
+    let first_categories = ["All", "Input", "Triggers", "Agent", "Tool"];
+    let second_categories = ["Logic", "Control", "Pipeline", "Output"];
+    let filters = column![
+        filter_row(app, &first_categories),
+        filter_row(app, &second_categories),
+    ]
+    .spacing(style::SPACE_SM);
 
     let query = app.library_search.to_lowercase();
     let mut rows = column![].spacing(style::SPACE_MD).width(Length::Fill);
@@ -55,7 +43,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         let delete_id = template.id.clone();
         let mut controls = row![
             style::pill(
-                "Add",
+                "Add & configure",
                 style::secondary_button,
                 (!app.run_active()).then_some(Message::LibraryAdd(add_id))
             ),
@@ -135,6 +123,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         .spacing(style::SPACE_MD)
         .align_y(Alignment::Center),
         style::field("Search name, description, or kind", &app.library_search)
+            .id(crate::app::library_search_id())
             .width(Length::Fill)
             .on_input(Message::LibrarySearch),
         filters,
@@ -152,28 +141,29 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         body = body.push(style::error_callout(error.as_str(), None));
     }
 
-    let list: Element<'_, Message> = if matches == 0 {
+    body = body.push(if matches == 0 {
         style::empty_state("No templates match", "Try a different search or category.")
     } else {
-        scrollable(rows)
-            .direction(style::scrollable_direction())
-            .style(style::scrollable_style)
-            .height(Length::Fill)
-            .into()
-    };
-    body = body.push(list);
+        rows.into()
+    });
 
-    let panel = container(body.padding(style::SPACE_XL))
-        .width(Length::Fixed(MODAL_WIDTH))
-        .height(Length::Fixed(MODAL_HEIGHT))
-        .style(crate::ui::modal_panel_style);
-    container(panel)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(crate::ui::modal_backdrop_style)
-        .into()
+    crate::ui::large_dialog(app, body, 840.0)
+}
+
+fn filter_row(app: &Forseti, categories: &[&'static str]) -> iced::widget::Row<'static, Message> {
+    let mut filters = row![].spacing(style::SPACE_SM);
+    for category in categories {
+        let selected = match *category {
+            "All" => app.library_category.is_none(),
+            value => app.library_category.as_deref() == Some(value),
+        };
+        let message = match *category {
+            "All" => Message::LibraryCategory(None),
+            value => Message::LibraryCategory(Some(value.to_owned())),
+        };
+        filters = filters.push(filter_pill(*category, selected, message));
+    }
+    filters
 }
 
 fn filter_pill(label: &'static str, selected: bool, message: Message) -> Element<'static, Message> {

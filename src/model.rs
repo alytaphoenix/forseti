@@ -25,6 +25,10 @@ pub struct GroupId(pub uuid::Uuid);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub u64);
 
+/// A UI-local workflow tab. It is deliberately absent from serialized workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TabId(pub u64);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PortId {
@@ -40,6 +44,7 @@ pub enum PortId {
     File,
     Image,
     Data,
+    Branch(u8),
 }
 
 impl PortId {
@@ -191,6 +196,7 @@ pub enum AgentMode {
     #[default]
     Embedded,
     External,
+    Orchestrator,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +260,230 @@ impl Default for AgentGroupDefinition {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteStrategy {
+    #[default]
+    EfficientFirst,
+    EfficientOnly,
+    CapableOnly,
+}
+
+/// Which Switchyard tier an extra model target overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTargetTier {
+    Efficient,
+    Capable,
+}
+
+impl ModelTargetTier {
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Efficient => "efficient",
+            Self::Capable => "capable",
+        }
+    }
+}
+
+/// Transport for an extra Switchyard route target. ACP targets are text-only
+/// model candidates: the subprocess runs its own tool loop and returns text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum ModelTargetTransport {
+    Http {
+        base_url: String,
+        #[serde(default)]
+        api_key_env: String,
+    },
+    Acp {
+        config: AcpConfig,
+    },
+}
+
+/// Overrides the Efficient or Capable candidate model served by an HTTP-routed
+/// embedded agent. Only used when the node itself uses HTTP transport; node-level
+/// `acp` transport remains mutually exclusive with route policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTarget {
+    pub model_id: String,
+    pub tier: ModelTargetTier,
+    pub transport: ModelTargetTransport,
+}
+
+impl ModelTarget {
+    /// Mistral Vibe as a Capable-tier ACP target (`vibe-acp`).
+    pub fn vibe() -> Self {
+        Self {
+            model_id: "vibe".to_owned(),
+            tier: ModelTargetTier::Capable,
+            transport: ModelTargetTransport::Acp {
+                config: AcpConfig::vibe(),
+            },
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.model_id.trim().is_empty() {
+            return Err("route target model id must not be empty".to_owned());
+        }
+        match &self.transport {
+            ModelTargetTransport::Http {
+                base_url,
+                api_key_env: _,
+            } => {
+                let parsed = reqwest::Url::parse(base_url.trim()).map_err(|_| {
+                    "route target base URL must be an absolute HTTP(S) URL with a host".to_owned()
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    return Err(
+                        "route target base URL must be an absolute HTTP(S) URL with a host"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            }
+            ModelTargetTransport::Acp { config } => config.validate(),
+        }
+    }
+}
+
+/// Per-workflow attention notifications. Credentials are resolved only from the
+/// named environment variable; the URL is the only secret-looking value stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationSettings {
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_token_env: Option<String>,
+}
+
+/// A persisted, serializable agent turn. This is intentionally separate from the
+/// richer graph `Value` and from the workflow conversation record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub role: AgentRole,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    User,
+    Assistant,
+}
+
+/// A workflow-persisted embedded-agent dock session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AgentSessionId(pub uuid::Uuid);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockView {
+    Chat,
+    Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockSessionConfig {
+    pub id: AgentSessionId,
+    pub name: String,
+    pub agent_node: NodeId,
+    pub view: DockView,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentRoute {
+    pub enabled: bool,
+    pub strategy: RouteStrategy,
+}
+
+pub const DEFAULT_ACP_TIMEOUT_SECS: u64 = 600;
+
+/// A stdio MCP server exposed to an ACP agent for one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpMcpServerConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// Agent Client Protocol (ACP) stdio transport for an embedded agent node.
+/// When set on an embedded `AgentDefinition`, `agent::execute` runs the turn
+/// against an ACP subprocess instead of an OpenAI-compatible HTTP endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Auto-approve `allow` permission requests; otherwise reject/cancel them.
+    #[serde(default)]
+    pub auto_approve: bool,
+    #[serde(default = "default_acp_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub mcp_servers: Vec<AcpMcpServerConfig>,
+}
+
+fn default_acp_timeout_secs() -> u64 {
+    DEFAULT_ACP_TIMEOUT_SECS
+}
+
+impl Default for AcpConfig {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            auto_approve: false,
+            timeout_secs: DEFAULT_ACP_TIMEOUT_SECS,
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
+impl AcpConfig {
+    /// Launch a Vali bot as an ACP agent subprocess (`vali acp --bot <target>`).
+    pub fn vali_bot(target: impl Into<String>) -> Self {
+        Self {
+            command: "vali".to_owned(),
+            args: vec!["acp".to_owned(), "--bot".to_owned(), target.into()],
+            ..Self::default()
+        }
+    }
+
+    /// Launch Mistral Vibe's ACP adapter (`vibe-acp`).
+    pub fn vibe() -> Self {
+        Self {
+            command: "vibe-acp".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.command.trim().is_empty() {
+            return Err("ACP command must not be empty".to_owned());
+        }
+        if self.timeout_secs == 0 {
+            return Err("ACP timeout must be greater than zero".to_owned());
+        }
+        for server in &self.mcp_servers {
+            if server.name.trim().is_empty() || server.command.trim().is_empty() {
+                return Err("ACP MCP server name and command must not be empty".to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct AgentDefinition {
@@ -272,6 +502,21 @@ pub struct AgentDefinition {
     pub reviews: ReviewRequirements,
     #[serde(default)]
     pub skills: Vec<PathBuf>,
+    #[serde(default)]
+    pub route: AgentRoute,
+    #[serde(default)]
+    pub acp: Option<AcpConfig>,
+    /// Optional per-tier candidate overrides for Switchyard routing (HTTP node
+    /// transport only). At most one target per tier; that target takes slot 0 of
+    /// its Switchyard `RoutingCategory`.
+    #[serde(default)]
+    pub model_targets: Vec<ModelTarget>,
+}
+
+impl AgentDefinition {
+    pub fn model_target(&self, tier: ModelTargetTier) -> Option<&ModelTarget> {
+        self.model_targets.iter().find(|target| target.tier == tier)
+    }
 }
 
 fn default_agent_id() -> String {
@@ -291,6 +536,9 @@ impl Default for AgentDefinition {
             start: StartPolicy::Immediate,
             reviews: ReviewRequirements::default(),
             skills: Vec::new(),
+            route: AgentRoute::default(),
+            acp: None,
+            model_targets: Vec::new(),
         }
     }
 }
@@ -468,9 +716,10 @@ impl AgentTool {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogicOperation {
+    #[default]
     And,
     Or,
     Xor,
@@ -502,6 +751,28 @@ impl Default for CodeStageDefinition {
             program: String::new(),
             args: Vec::new(),
             working_dir: None,
+            timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ContainerDefinition {
+    pub image: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub workspace: PathBuf,
+    pub timeout_secs: u64,
+}
+
+impl Default for ContainerDefinition {
+    fn default() -> Self {
+        Self {
+            image: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            workspace: PathBuf::new(),
             timeout_secs: 30,
         }
     }
@@ -568,6 +839,96 @@ impl Default for HttpRequestDefinition {
             headers: Vec::new(),
             body: String::new(),
             timeout_secs: 30,
+        }
+    }
+}
+
+/// Largest number of branches one Decision block can expose.
+pub const MAX_DECISION_OPTIONS: usize = 6;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionMode {
+    #[default]
+    Rules,
+    Model,
+    Logic,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionProvider {
+    #[default]
+    SystemOne,
+    Chat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DecisionOption {
+    pub id: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DecisionRule {
+    pub predicate: Predicate,
+    pub option: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DecisionModel {
+    pub provider: DecisionProvider,
+    /// Full URL the block POSTs to, used verbatim — no path is appended, so a
+    /// local System One or chat model can live on any path.
+    pub endpoint: String,
+    /// Environment variable holding the bearer key; empty sends no auth header.
+    pub api_key_env: String,
+    pub model: String,
+    pub instructions: String,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DecisionDefinition {
+    pub mode: DecisionMode,
+    #[serde(default)]
+    pub logic_operation: LogicOperation,
+    pub options: Vec<DecisionOption>,
+    pub rules: Vec<DecisionRule>,
+    /// Option id used when no rule matches (Rules mode).
+    pub fallback: String,
+    pub model: DecisionModel,
+}
+
+impl Default for DecisionDefinition {
+    fn default() -> Self {
+        Self {
+            mode: DecisionMode::Rules,
+            logic_operation: LogicOperation::And,
+            options: vec![
+                DecisionOption {
+                    id: "approve".to_owned(),
+                    description: String::new(),
+                },
+                DecisionOption {
+                    id: "revise".to_owned(),
+                    description: String::new(),
+                },
+            ],
+            rules: Vec::new(),
+            fallback: "approve".to_owned(),
+            model: DecisionModel {
+                provider: DecisionProvider::SystemOne,
+                endpoint: String::new(),
+                api_key_env: String::new(),
+                model: String::new(),
+                instructions: String::new(),
+                timeout_secs: 30,
+            },
         }
     }
 }
@@ -773,6 +1134,22 @@ impl Default for StartDefinition {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct WebhookTriggerDefinition {
+    pub path: String,
+    pub token_env: String,
+}
+
+impl Default for WebhookTriggerDefinition {
+    fn default() -> Self {
+        Self {
+            path: "/webhook".to_owned(),
+            token_env: "FORSETI_WEBHOOK_TOKEN".to_owned(),
+        }
+    }
+}
+
 /// The values handed to a run's Start part: tool arguments from an external
 /// agent, or a chat message with its attachments. File and image inputs cross the
 /// boundary as paths; the runner reads their bytes.
@@ -878,6 +1255,7 @@ pub enum NodeKind {
     AgentGroup(AgentGroupDefinition),
     Tool(CommandTool),
     Start(StartDefinition),
+    WebhookTrigger(WebhookTriggerDefinition),
     End(EndDefinition),
     WorkflowTool(WorkflowToolDefinition),
     Logic {
@@ -891,7 +1269,9 @@ pub enum NodeKind {
         #[serde(default)]
         parameters: Vec<HumanGateParameter>,
     },
+    Decision(DecisionDefinition),
     CodeStage(CodeStageDefinition),
+    Container(ContainerDefinition),
     FileRead {
         path: PathBuf,
         max_bytes: u64,
@@ -902,6 +1282,7 @@ pub enum NodeKind {
         predicate: FilePredicate,
     },
     HttpRequest(HttpRequestDefinition),
+    RestOutput(HttpRequestDefinition),
     JsonExtract {
         pointer: String,
     },
@@ -928,6 +1309,7 @@ impl NodeKind {
             "agent-group" => Self::AgentGroup(AgentGroupDefinition::default()),
             "tool" => Self::Tool(CommandTool::default()),
             "start" => Self::Start(StartDefinition::default()),
+            "webhook-trigger" => Self::WebhookTrigger(WebhookTriggerDefinition::default()),
             "end" => Self::End(EndDefinition::default()),
             "workflow-tool" => Self::WorkflowTool(WorkflowToolDefinition::default()),
             "logic-and" => Self::Logic {
@@ -957,7 +1339,9 @@ impl NodeKind {
             "conditional-is-true" => Self::Conditional {
                 predicate: Predicate::IsTrue,
             },
+            "decision" => Self::Decision(DecisionDefinition::default()),
             "code-stage" => Self::CodeStage(CodeStageDefinition::default()),
+            "container" => Self::Container(ContainerDefinition::default()),
             "file-read" => Self::FileRead {
                 path: PathBuf::new(),
                 max_bytes: DEFAULT_STAGE_MAX_BYTES,
@@ -968,6 +1352,7 @@ impl NodeKind {
                 predicate: FilePredicate::default(),
             },
             "http-request" => Self::HttpRequest(HttpRequestDefinition::default()),
+            "rest-output" => Self::RestOutput(HttpRequestDefinition::default()),
             "json-extract" => Self::JsonExtract {
                 pointer: String::new(),
             },
@@ -994,12 +1379,15 @@ impl NodeKind {
             | Self::Tool(_)
             | Self::WorkflowTool(_)
             | Self::Start(_)
+            | Self::WebhookTrigger(_)
             | Self::Env { .. } => &[],
             Self::Agent(_) | Self::AgentGroup(_) => &AGENT_INPUTS,
             Self::CodeStage(_)
+            | Self::Container(_)
             | Self::FileRead { .. }
             | Self::FileCheck { .. }
             | Self::HttpRequest(_)
+            | Self::RestOutput(_)
             | Self::JsonExtract { .. }
             | Self::FileWrite { .. }
             | Self::GithubPr(_)
@@ -1007,6 +1395,8 @@ impl NodeKind {
             Self::Logic { .. } => &LOGIC_INPUTS,
             Self::Conditional { .. } => &ANY_INPUTS,
             Self::HumanGate { .. } => &ANY_INPUTS,
+            Self::Decision(definition) if definition.mode == DecisionMode::Logic => &LOGIC_INPUTS,
+            Self::Decision(_) => &ANY_INPUTS,
             Self::TextOutput => &ANY_INPUTS,
             Self::CodeOutput { .. } => &TEXT_INPUTS,
             Self::ImageOutput => &IMAGE_INPUTS,
@@ -1019,6 +1409,7 @@ impl NodeKind {
         match self {
             Self::Chat { .. } | Self::Scope { .. } => &TEXT_OUTPUTS,
             Self::Start(_) => &START_OUTPUTS,
+            Self::WebhookTrigger(_) => &TEXT_OUTPUTS,
             Self::Image { .. } => &IMAGE_OUTPUTS,
             Self::Media { .. } => &FILE_OUTPUTS,
             Self::Agent(_) | Self::AgentGroup(_) => &TEXT_OUTPUTS,
@@ -1026,7 +1417,14 @@ impl NodeKind {
             Self::Logic { .. } => &BOOLEAN_OUTPUTS,
             Self::Conditional { .. } => &CONDITIONAL_OUTPUTS,
             Self::HumanGate { .. } => &HUMAN_GATE_OUTPUTS,
+            Self::Decision(definition) if definition.mode == DecisionMode::Logic => {
+                &DECISION_LOGIC_OUTPUTS
+            }
+            Self::Decision(definition) => {
+                &DECISION_OUTPUTS[definition.options.len().min(MAX_DECISION_OPTIONS)][..]
+            }
             Self::CodeStage(_)
+            | Self::Container(_)
             | Self::FileCheck { .. }
             | Self::HttpRequest(_)
             | Self::GithubPr(_)
@@ -1039,6 +1437,7 @@ impl NodeKind {
             | Self::CodeOutput { .. }
             | Self::ImageOutput
             | Self::MediaOutput
+            | Self::RestOutput(_)
             | Self::End(_) => &[],
         }
     }
@@ -1049,6 +1448,24 @@ impl NodeKind {
 
     pub fn output_port(&self, id: PortId) -> Option<&'static PortDef> {
         self.outputs().iter().find(|port| port.id == id)
+    }
+
+    /// Block-specific name for one output port, when the block names its own ports.
+    pub fn output_port_name(&self, id: PortId) -> Option<String> {
+        match self {
+            Self::Decision(definition) => match id {
+                PortId::Branch(index) => definition
+                    .options
+                    .get(index as usize)
+                    .map(|option| option.id.clone()),
+                PortId::Decision if definition.mode == DecisionMode::Logic => {
+                    Some("decision".to_owned())
+                }
+                PortId::Response => Some("response".to_owned()),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub fn has_data_input(&self) -> bool {
@@ -1062,9 +1479,11 @@ impl NodeKind {
         matches!(
             self,
             Self::CodeStage(_)
+                | Self::Container(_)
                 | Self::FileRead { .. }
                 | Self::FileCheck { .. }
                 | Self::HttpRequest(_)
+                | Self::RestOutput(_)
                 | Self::GithubPr(_)
                 | Self::JiraIssue(_)
         )
@@ -1089,6 +1508,7 @@ impl NodeKind {
             Self::Tool(_) => "Command Tool",
             Self::WorkflowTool(_) => "Workflow Tool",
             Self::Start(_) => "Start",
+            Self::WebhookTrigger(_) => "Webhook Trigger",
             Self::End(_) => "End",
             Self::Logic { operation } => match operation {
                 LogicOperation::And => "Logic And",
@@ -1104,10 +1524,13 @@ impl NodeKind {
                 Predicate::IsTrue => "Conditional Is True",
             },
             Self::HumanGate { .. } => "Human Gate",
+            Self::Decision(_) => "Decision",
             Self::CodeStage(_) => "Code Stage",
+            Self::Container(_) => "Container",
             Self::FileRead { .. } => "File Read",
             Self::FileCheck { .. } => "File Check",
             Self::HttpRequest(_) => "HTTP Request",
+            Self::RestOutput(_) => "REST Output",
             Self::JsonExtract { .. } => "JSON Extract",
             Self::FileWrite { .. } => "File Write",
             Self::Env { .. } => "Environment Variable",
@@ -1131,13 +1554,17 @@ impl NodeKind {
             Self::Tool(_) => "Tool",
             Self::WorkflowTool(_) => "Workflow",
             Self::Start(_) => "Start",
+            Self::WebhookTrigger(_) => "Webhook",
             Self::End(_) => "End",
             Self::Logic { .. } => "Logic",
             Self::Conditional { .. } => "Conditional",
             Self::HumanGate { .. } => "Human Gate",
+            Self::Decision(_) => "Decision",
             Self::CodeStage(_) => "Code",
+            Self::Container(_) => "Container",
             Self::FileRead { .. } | Self::FileCheck { .. } | Self::FileWrite { .. } => "File",
             Self::HttpRequest(_) => "HTTP",
+            Self::RestOutput(_) => "REST",
             Self::JsonExtract { .. } => "JSON",
             Self::Env { .. } => "Environment",
             Self::GithubPr(_) => "GitHub",
@@ -1159,7 +1586,9 @@ impl NodeKind {
             | Self::FileRead { .. } => "Input",
             Self::Agent(_) | Self::AgentGroup(_) => "Agent",
             Self::Tool(_) | Self::WorkflowTool(_) => "Tool",
+            Self::WebhookTrigger(_) => "Triggers",
             Self::CodeStage(_)
+            | Self::Container(_)
             | Self::FileCheck { .. }
             | Self::HttpRequest(_)
             | Self::JsonExtract { .. }
@@ -1167,11 +1596,12 @@ impl NodeKind {
             | Self::GithubPr(_)
             | Self::JiraIssue(_) => "Pipeline",
             Self::Logic { .. } => "Logic",
-            Self::Conditional { .. } | Self::HumanGate { .. } => "Control",
+            Self::Conditional { .. } | Self::HumanGate { .. } | Self::Decision(_) => "Control",
             Self::TextOutput
             | Self::CodeOutput { .. }
             | Self::ImageOutput
             | Self::MediaOutput
+            | Self::RestOutput(_)
             | Self::End(_) => "Output",
         }
     }
@@ -1308,6 +1738,49 @@ const HUMAN_GATE_OUTPUTS: [PortDef; 4] = [
         label: "response",
     },
 ];
+
+static DECISION_OUTPUTS: std::sync::LazyLock<[Vec<PortDef>; MAX_DECISION_OPTIONS + 1]> =
+    std::sync::LazyLock::new(|| {
+        std::array::from_fn(|count| {
+            let mut ports: Vec<PortDef> = (0..count as u8)
+                .map(|index| PortDef {
+                    id: PortId::Branch(index),
+                    data_type: DataType::Any,
+                    label: "branch",
+                })
+                .collect();
+            ports.push(PortDef {
+                id: PortId::Response,
+                data_type: DataType::Text,
+                label: "response",
+            });
+            ports
+        })
+    });
+
+static DECISION_LOGIC_OUTPUTS: [PortDef; 4] = [
+    PortDef {
+        id: PortId::Branch(0),
+        data_type: DataType::Any,
+        label: "branch",
+    },
+    PortDef {
+        id: PortId::Branch(1),
+        data_type: DataType::Any,
+        label: "branch",
+    },
+    PortDef {
+        id: PortId::Decision,
+        data_type: DataType::Boolean,
+        label: "decision",
+    },
+    PortDef {
+        id: PortId::Response,
+        data_type: DataType::Text,
+        label: "response",
+    },
+];
+
 /// Every deterministic pipeline stage emits its primary payload on `Out` plus a
 /// `Decision` and exactly one of `True`/`False` carrying the same payload, so the
 /// existing conditional routing pattern selects exclusive downstream paths.
@@ -1447,6 +1920,10 @@ pub struct Workflow {
     pub sections: BTreeMap<SectionId, Section>,
     #[serde(default)]
     pub next_section_id: u64,
+    #[serde(default)]
+    pub notifications: NotificationSettings,
+    #[serde(default)]
+    pub agent_sessions: Vec<DockSessionConfig>,
 }
 
 impl Default for Workflow {
@@ -1461,11 +1938,42 @@ impl Default for Workflow {
             policy: WorkflowPolicy::default(),
             sections: BTreeMap::new(),
             next_section_id: 1,
+            notifications: NotificationSettings::default(),
+            agent_sessions: Vec::new(),
         }
     }
 }
 
 impl Workflow {
+    pub fn agent_starter() -> Self {
+        let mut workflow = Self::default();
+        workflow.name = "Agent assistant".to_owned();
+        let chat = workflow.add_node(
+            NodeKind::Chat {
+                text: String::new(),
+            },
+            Point { x: 0.0, y: 0.0 },
+            None,
+        );
+        let agent = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                agent_id: "assistant".to_owned(),
+                mode: AgentMode::External,
+                ..AgentDefinition::default()
+            }),
+            Point { x: 280.0, y: 0.0 },
+            None,
+        );
+        let output = workflow.add_node(NodeKind::TextOutput, Point { x: 560.0, y: 0.0 }, None);
+        workflow
+            .connect(chat, PortId::Out, agent, PortId::In)
+            .expect("starter chat connects to agent");
+        workflow
+            .connect(agent, PortId::Out, output, PortId::In)
+            .expect("starter agent connects to output");
+        workflow
+    }
+
     pub fn add_node(&mut self, kind: NodeKind, position: Point, title: Option<&str>) -> NodeId {
         let base = title
             .map(str::trim)
@@ -1516,6 +2024,8 @@ impl Workflow {
             return false;
         }
         self.edges.retain(|edge| edge.from != id && edge.to != id);
+        self.agent_sessions
+            .retain(|session| session.agent_node != id);
         true
     }
 
@@ -1756,6 +2266,70 @@ impl Workflow {
         self.edges.len() != before
     }
 
+    /// Remove one Decision option, dropping the edges that used its port and
+    /// shifting the later branch ports down, and dropping the rules and fallback
+    /// that named it. Returns false — changing nothing — when the block would be
+    /// left with fewer than two options or the index is out of range.
+    pub fn remove_decision_option(&mut self, id: NodeId, index: usize) -> bool {
+        {
+            let Some(node) = self.nodes.get_mut(&id) else {
+                return false;
+            };
+            let NodeKind::Decision(definition) = &mut node.kind else {
+                return false;
+            };
+            if definition.options.len() <= 2 || index >= definition.options.len() {
+                return false;
+            }
+            let removed = definition.options.remove(index).id;
+            definition.rules.retain(|rule| rule.option != removed);
+            if definition.fallback == removed {
+                definition.fallback = definition.options[0].id.clone();
+            }
+        }
+
+        let removed_index = index as u8;
+        self.edges.retain_mut(|edge| {
+            if edge.from != id {
+                return true;
+            }
+            match edge.from_port {
+                PortId::Branch(port) if port == removed_index => false,
+                PortId::Branch(port) if port > removed_index => {
+                    edge.from_port = PortId::Branch(port - 1);
+                    true
+                }
+                _ => true,
+            }
+        });
+        true
+    }
+
+    /// Rename one Decision option, repointing the rules and the fallback that
+    /// used the old id. Returns false when the node or index does not exist.
+    pub fn rename_decision_option(&mut self, id: NodeId, index: usize, new_id: String) -> bool {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return false;
+        };
+        let NodeKind::Decision(definition) = &mut node.kind else {
+            return false;
+        };
+        if index >= definition.options.len() {
+            return false;
+        }
+        let old_id = std::mem::replace(&mut definition.options[index].id, new_id);
+        let new_id = definition.options[index].id.clone();
+        for rule in &mut definition.rules {
+            if rule.option == old_id {
+                rule.option = new_id.clone();
+            }
+        }
+        if definition.fallback == old_id {
+            definition.fallback = new_id;
+        }
+        true
+    }
+
     pub fn incident_edges(&self, id: NodeId) -> Vec<(Edge, &'static str)> {
         self.edges
             .iter()
@@ -1775,6 +2349,180 @@ impl Workflow {
 
     pub fn node_title(&self, id: NodeId) -> Option<&str> {
         self.nodes.get(&id).map(|node| node.title.as_str())
+    }
+
+    /// Returns the coordinator node after workflow validation has established
+    /// that there is at most one Orchestrator agent.
+    pub fn orchestrator_id(&self) -> Option<NodeId> {
+        self.nodes
+            .values()
+            .find(|node| {
+                matches!(&node.kind, NodeKind::Agent(agent) if agent.mode == AgentMode::Orchestrator)
+            })
+            .map(|node| node.id)
+    }
+
+    fn validate_orchestrator(&self) -> Result<(), WorkflowError> {
+        let orchestrators = self
+            .nodes
+            .values()
+            .filter(|node| {
+                matches!(&node.kind, NodeKind::Agent(agent) if agent.mode == AgentMode::Orchestrator)
+            })
+            .collect::<Vec<_>>();
+        if orchestrators.is_empty() {
+            return Ok(());
+        }
+        if orchestrators.len() != 1 {
+            return Err(WorkflowError::invalid(
+                "orchestrator workflows require exactly one orchestrator",
+            ));
+        }
+        let coordinator = orchestrators[0];
+        let NodeKind::Agent(coordinator_agent) = &coordinator.kind else {
+            unreachable!("orchestrator node is an Agent")
+        };
+
+        for node in self.nodes.values() {
+            if let NodeKind::Agent(agent) = &node.kind
+                && agent.mode == AgentMode::Embedded
+            {
+                return Err(WorkflowError::invalid(
+                    "orchestrator workflows cannot contain embedded agents",
+                ));
+            }
+        }
+
+        let mut worker_ids = BTreeSet::new();
+        let mut workers = Vec::new();
+        for node in self.nodes.values() {
+            match &node.kind {
+                NodeKind::Agent(agent) if agent.mode == AgentMode::External => {
+                    workers.push(node);
+                    if agent.agent_id == coordinator_agent.agent_id
+                        || !worker_ids.insert(agent.agent_id.clone())
+                    {
+                        return Err(WorkflowError::invalid(
+                            "orchestrator worker agent ids must be unique and differ from the coordinator",
+                        ));
+                    }
+                }
+                NodeKind::AgentGroup(group) => {
+                    workers.push(node);
+                    for member in &group.members {
+                        if member.agent_id == coordinator_agent.agent_id
+                            || !worker_ids.insert(member.agent_id.clone())
+                        {
+                            return Err(WorkflowError::invalid(
+                                "orchestrator worker agent ids must be unique and differ from the coordinator",
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if worker_ids.is_empty() {
+            return Err(WorkflowError::invalid(
+                "orchestrator workflows require at least one external worker",
+            ));
+        }
+
+        let has_input = self
+            .edges
+            .iter()
+            .any(|edge| edge.to == coordinator.id && edge.to_port == PortId::In);
+        let has_output = self
+            .edges
+            .iter()
+            .any(|edge| edge.from == coordinator.id && edge.from_port == PortId::Out);
+        if !has_input || !has_output {
+            return Err(WorkflowError::invalid(format!(
+                "{}: orchestrator requires a data input and output edge",
+                coordinator.title
+            )));
+        }
+
+        for worker in workers {
+            let has_input = self
+                .edges
+                .iter()
+                .any(|edge| edge.to == worker.id && edge.to_port == PortId::In);
+            let has_output = self
+                .edges
+                .iter()
+                .any(|edge| edge.from == worker.id && edge.from_port == PortId::Out);
+            if has_input || has_output {
+                return Err(WorkflowError::invalid(format!(
+                    "{}: orchestrator workers must be disconnected from data edges",
+                    worker.title
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_notifications(&self) -> Result<(), WorkflowError> {
+        if let Some(url) = self.notifications.webhook_url.as_deref() {
+            let parsed = reqwest::Url::parse(url.trim()).map_err(|_| {
+                WorkflowError::invalid("webhook notification URL must be a valid http(s) URL")
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(WorkflowError::invalid(
+                    "webhook notification URL must use http or https and include a host",
+                ));
+            }
+        }
+        if self
+            .notifications
+            .webhook_token_env
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            return Err(WorkflowError::invalid(
+                "webhook notification token environment name must not be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_dock_sessions(&self) -> Result<(), WorkflowError> {
+        let mut ids = BTreeSet::new();
+        for session in &self.agent_sessions {
+            if !ids.insert(session.id) {
+                return Err(WorkflowError::invalid(format!(
+                    "duplicate dock session id {}",
+                    session.id.0
+                )));
+            }
+            if session.name.trim().is_empty() {
+                return Err(WorkflowError::invalid(
+                    "dock session names must not be empty",
+                ));
+            }
+            match self.nodes.get(&session.agent_node) {
+                Some(Node {
+                    kind:
+                        NodeKind::Agent(AgentDefinition {
+                            mode: AgentMode::Embedded,
+                            ..
+                        }),
+                    ..
+                }) => {}
+                Some(_) => {
+                    return Err(WorkflowError::invalid(
+                        "dock sessions require embedded agents",
+                    ));
+                }
+                None => {
+                    return Err(WorkflowError::invalid(format!(
+                        "dock session references unknown agent node {}",
+                        session.agent_node.0
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), WorkflowError> {
@@ -1842,6 +2590,10 @@ impl Workflow {
         self.validate_boundaries()?;
         self.validate_sections()?;
         self.validate_policy()?;
+        self.validate_routes()?;
+        self.validate_orchestrator()?;
+        self.validate_notifications()?;
+        self.validate_dock_sessions()?;
         if let Some(node) = self.nodes.values().find(
             |node| matches!(&node.kind, NodeKind::AgentGroup(group) if group.members.is_empty()),
         ) {
@@ -1851,6 +2603,58 @@ impl Workflow {
             )));
         }
         self.topological_order()?;
+        Ok(())
+    }
+
+    fn validate_routes(&self) -> Result<(), WorkflowError> {
+        let routed = self
+            .nodes
+            .values()
+            .any(|node| matches!(&node.kind, NodeKind::Agent(agent) if agent.route.enabled));
+        if !routed {
+            return Ok(());
+        }
+        for node in self.nodes.values() {
+            match &node.kind {
+                NodeKind::Agent(agent) => {
+                    if agent.mode == AgentMode::External {
+                        return Err(WorkflowError::invalid(
+                            "routed workflows require embedded agents; External MCP bypasses Forseti routing",
+                        ));
+                    }
+                    if agent.mode == AgentMode::Orchestrator {
+                        return Err(WorkflowError::invalid(
+                            "routed workflows require embedded agents; Orchestrator bypasses Forseti routing",
+                        ));
+                    }
+                    if !agent.route.enabled {
+                        return Err(WorkflowError::invalid(
+                            "routed workflows require every Agent node to enable routing",
+                        ));
+                    }
+                    let has_input = self
+                        .edges
+                        .iter()
+                        .any(|edge| edge.to == node.id && edge.to_port == PortId::In);
+                    let has_output = self
+                        .edges
+                        .iter()
+                        .any(|edge| edge.from == node.id && edge.from_port == PortId::Out);
+                    if !has_input || !has_output {
+                        return Err(WorkflowError::invalid(format!(
+                            "{}: routed agents require a data input and output edge",
+                            node.title
+                        )));
+                    }
+                }
+                NodeKind::AgentGroup(_) => {
+                    return Err(WorkflowError::invalid(
+                        "routed workflows do not support agent groups; use embedded Agent nodes",
+                    ));
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -1867,6 +2671,19 @@ impl Workflow {
             .values()
             .filter(|node| matches!(node.kind, NodeKind::End(_)))
             .count();
+        let triggers = self
+            .nodes
+            .values()
+            .filter(|node| matches!(node.kind, NodeKind::WebhookTrigger(_)))
+            .count();
+        if triggers > 0 {
+            if triggers != 1 || !starts.is_empty() || ends > 1 {
+                return Err(WorkflowError::invalid(
+                    "webhook workflows require one Webhook Trigger, no Start, and at most one End",
+                ));
+            }
+            return Ok(());
+        }
         if !matches!((starts.len(), ends), (0, 0) | (1, 1)) {
             return Err(WorkflowError::invalid(
                 "workflows with a Start require exactly one Start and one End",
@@ -2006,7 +2823,9 @@ impl Workflow {
         }
         for node in self.nodes.values() {
             if let NodeKind::Agent(agent) = &node.kind {
-                if agent.mode == AgentMode::External && !identifier.is_match(&agent.agent_id) {
+                if matches!(agent.mode, AgentMode::External | AgentMode::Orchestrator)
+                    && !identifier.is_match(&agent.agent_id)
+                {
                     return Err(WorkflowError::invalid(format!(
                         "{}: agent id must match ^[A-Za-z0-9_-]{{1,64}}$",
                         node.title
@@ -2020,6 +2839,47 @@ impl Workflow {
                         "{}: embedded agents require immediate start and review off",
                         node.title
                     )));
+                }
+
+                if let Some(acp) = &agent.acp {
+                    if agent.mode != AgentMode::Embedded {
+                        return Err(WorkflowError::invalid(format!(
+                            "{}: ACP transport requires an embedded agent",
+                            node.title
+                        )));
+                    }
+                    if agent.route.enabled {
+                        return Err(WorkflowError::invalid(format!(
+                            "{}: ACP transport does not use OpenAI route policy",
+                            node.title
+                        )));
+                    }
+                    acp.validate().map_err(WorkflowError::invalid)?;
+                }
+                let mut seen_tiers = BTreeSet::new();
+                let mut seen_model_ids = BTreeSet::new();
+                for target in &agent.model_targets {
+                    if !seen_tiers.insert(target.tier) {
+                        return Err(WorkflowError::invalid(format!(
+                            "{}: at most one route target is allowed per tier",
+                            node.title
+                        )));
+                    }
+                    if target.model_id == agent.efficient_model
+                        || target.model_id == agent.capable_model
+                        || !seen_model_ids.insert(target.model_id.clone())
+                    {
+                        return Err(WorkflowError::invalid(format!(
+                            "{}: route target model id '{}' must be unique and differ from base model IDs",
+                            node.title, target.model_id
+                        )));
+                    }
+                    target.validate().map_err(|error| {
+                        WorkflowError::invalid(format!(
+                            "{}: route target '{}': {error}",
+                            node.title, target.model_id
+                        ))
+                    })?;
                 }
             }
             if let NodeKind::AgentGroup(group) = &node.kind {
@@ -2139,6 +2999,92 @@ mod tests {
     fn output(workflow: &mut Workflow) -> NodeId {
         workflow.add_node(NodeKind::TextOutput, Point { x: 160.0, y: 0.0 }, None)
     }
+    fn orchestrator_workflow() -> Workflow {
+        let mut workflow = Workflow::default();
+        let chat = source(&mut workflow);
+        let coordinator = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                agent_id: "orchestrator".into(),
+                mode: AgentMode::Orchestrator,
+                system_prompt: "coordinate".into(),
+                ..AgentDefinition::default()
+            }),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                agent_id: "researcher".into(),
+                mode: AgentMode::External,
+                system_prompt: "research".into(),
+                ..AgentDefinition::default()
+            }),
+            Point { x: 0.0, y: 160.0 },
+            None,
+        );
+        let output = output(&mut workflow);
+        workflow
+            .connect(chat, PortId::Out, coordinator, PortId::In)
+            .expect("coordinator input");
+        workflow
+            .connect(coordinator, PortId::Out, output, PortId::In)
+            .expect("coordinator output");
+        workflow
+    }
+
+    #[test]
+    fn agent_starter_builds_valid_default_deny_workflow() {
+        let workflow = Workflow::agent_starter();
+        assert_eq!(workflow.name, "Agent assistant");
+        assert_eq!(workflow.nodes.len(), 3);
+        assert_eq!(workflow.edges.len(), 2);
+        assert_eq!(workflow.policy, WorkflowPolicy::default());
+        assert_eq!(workflow.policy.default_effect, DefaultEffect::Deny);
+
+        let chat = workflow
+            .nodes
+            .values()
+            .find(|node| matches!(node.kind, NodeKind::Chat { .. }))
+            .expect("chat node");
+        assert_eq!(chat.position, Point { x: 0.0, y: 0.0 });
+        assert!(matches!(&chat.kind, NodeKind::Chat { text } if text.is_empty()));
+
+        let agent = workflow
+            .nodes
+            .values()
+            .find(|node| matches!(node.kind, NodeKind::Agent(_)))
+            .expect("agent node");
+        assert_eq!(agent.position, Point { x: 280.0, y: 0.0 });
+        assert!(matches!(
+            &agent.kind,
+            NodeKind::Agent(definition)
+                if definition.agent_id == "assistant" && definition.mode == AgentMode::External
+        ));
+
+        let output = workflow
+            .nodes
+            .values()
+            .find(|node| matches!(node.kind, NodeKind::TextOutput))
+            .expect("output node");
+        assert_eq!(output.position, Point { x: 560.0, y: 0.0 });
+
+        assert!(workflow.edges.contains(&Edge {
+            from: chat.id,
+            from_port: PortId::Out,
+            to: agent.id,
+            to_port: PortId::In,
+        }));
+        assert!(workflow.edges.contains(&Edge {
+            from: agent.id,
+            from_port: PortId::Out,
+            to: output.id,
+            to_port: PortId::In,
+        }));
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        crate::run::validate_for_run(&workflow, temp_dir.path())
+            .expect("starter validates for run");
+    }
 
     #[test]
     fn connects_compatible_edges() {
@@ -2150,6 +3096,152 @@ mod tests {
             .expect("connect");
         assert_eq!(workflow.edges.len(), 1);
         workflow.validate().expect("valid");
+    }
+
+    #[test]
+    fn decision_outputs_track_the_configured_options() {
+        let ports = NodeKind::Decision(DecisionDefinition::default()).outputs();
+        assert_eq!(
+            ports.iter().map(|port| port.id).collect::<Vec<_>>(),
+            vec![PortId::Branch(0), PortId::Branch(1), PortId::Response]
+        );
+        let mut definition = DecisionDefinition::default();
+        definition.options.push(DecisionOption {
+            id: "escalate".into(),
+            description: String::new(),
+        });
+        definition.options.push(DecisionOption {
+            id: "archive".into(),
+            description: String::new(),
+        });
+        let ports = NodeKind::Decision(definition).outputs();
+        assert_eq!(ports.len(), 5);
+        assert_eq!(ports.last().map(|port| port.id), Some(PortId::Response));
+        let mut logic = DecisionDefinition::default();
+        logic.mode = DecisionMode::Logic;
+        let ports = NodeKind::Decision(logic).outputs();
+        assert_eq!(
+            ports.iter().map(|port| port.id).collect::<Vec<_>>(),
+            vec![
+                PortId::Branch(0),
+                PortId::Branch(1),
+                PortId::Decision,
+                PortId::Response,
+            ]
+        );
+    }
+
+    #[test]
+    fn removing_a_decision_option_rewires_edges_rules_and_fallback() {
+        let mut workflow = Workflow::default();
+        let mut definition = DecisionDefinition::default();
+        definition.options.push(DecisionOption {
+            id: "escalate".into(),
+            description: String::new(),
+        });
+        definition.rules = vec![
+            DecisionRule {
+                predicate: Predicate::Contains("keep".into()),
+                option: "approve".into(),
+            },
+            DecisionRule {
+                predicate: Predicate::Contains("remove".into()),
+                option: "revise".into(),
+            },
+        ];
+        definition.fallback = "revise".into();
+        let decision = workflow.add_node(NodeKind::Decision(definition), Point::default(), None);
+        let approve_output = output(&mut workflow);
+        let revise_output = output(&mut workflow);
+        let escalate_output = output(&mut workflow);
+        for (port, sink) in [
+            (PortId::Branch(0), approve_output),
+            (PortId::Branch(1), revise_output),
+            (PortId::Branch(2), escalate_output),
+        ] {
+            workflow
+                .connect(decision, port, sink, PortId::In)
+                .expect("connect branch");
+        }
+
+        assert!(workflow.remove_decision_option(decision, 1));
+        workflow.validate().expect("rewired workflow validates");
+        assert!(
+            !workflow
+                .edges
+                .iter()
+                .any(|edge| edge.from == decision && edge.to == revise_output)
+        );
+        assert!(workflow.edges.iter().any(|edge| {
+            edge.from == decision
+                && edge.to == escalate_output
+                && edge.from_port == PortId::Branch(1)
+        }));
+        assert!(
+            !workflow
+                .edges
+                .iter()
+                .any(|edge| edge.from == decision && edge.from_port == PortId::Branch(2))
+        );
+        let NodeKind::Decision(definition) = &workflow.nodes.get(&decision).expect("decision").kind
+        else {
+            panic!("decision node")
+        };
+        assert_eq!(definition.options.len(), 2);
+        assert_eq!(definition.rules.len(), 1);
+        assert_eq!(definition.rules[0].option, "approve");
+        assert_eq!(definition.fallback, "approve");
+
+        let before = workflow.clone();
+        assert!(!workflow.remove_decision_option(decision, 0));
+        assert_eq!(workflow, before);
+    }
+
+    #[test]
+    fn renaming_a_decision_option_repoints_rules_and_fallback() {
+        let mut workflow = Workflow::default();
+        let decision = workflow.add_node(
+            NodeKind::Decision(DecisionDefinition {
+                rules: vec![DecisionRule {
+                    predicate: Predicate::Contains("revise".into()),
+                    option: "revise".into(),
+                }],
+                fallback: "revise".into(),
+                ..DecisionDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        assert!(workflow.rename_decision_option(decision, 1, "rework".into()));
+        let NodeKind::Decision(definition) = &workflow.nodes.get(&decision).expect("decision").kind
+        else {
+            panic!("decision node")
+        };
+        assert_eq!(definition.options[1].id, "rework");
+        assert_eq!(definition.rules[0].option, "rework");
+        assert_eq!(definition.fallback, "rework");
+    }
+
+    #[test]
+    fn validate_rejects_an_edge_from_a_branch_port_the_block_does_not_have() {
+        let mut workflow = Workflow::default();
+        let decision = workflow.add_node(
+            NodeKind::Decision(DecisionDefinition::default()),
+            Point::default(),
+            None,
+        );
+        let sink = output(&mut workflow);
+        workflow.edges.push(Edge {
+            from: decision,
+            from_port: PortId::Branch(2),
+            to: sink,
+            to_port: PortId::In,
+        });
+        let error = workflow
+            .validate()
+            .expect_err("invalid branch edge")
+            .to_string();
+        assert!(error.contains("has no output port"), "{error}");
     }
 
     #[test]
@@ -2548,6 +3640,149 @@ mod tests {
     }
 
     #[test]
+    fn routed_agents_require_data_input_and_output_edges() {
+        let mut workflow = Workflow::default();
+        let from = source(&mut workflow);
+        let agent = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                route: AgentRoute {
+                    enabled: true,
+                    ..AgentRoute::default()
+                },
+                ..AgentDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        let to = output(&mut workflow);
+        workflow
+            .connect(from, PortId::Out, agent, PortId::In)
+            .expect("input");
+        let error = workflow.validate().expect_err("missing output");
+        assert!(error.to_string().contains("input and output"));
+        workflow
+            .connect(agent, PortId::Out, to, PortId::In)
+            .expect("output");
+        workflow.validate().expect("routed graph");
+    }
+
+    #[test]
+    fn routed_workflows_reject_external_agents_and_unrouted_agents() {
+        let mut workflow = Workflow::default();
+        let from = source(&mut workflow);
+        let agent = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                mode: AgentMode::External,
+                route: AgentRoute {
+                    enabled: true,
+                    ..AgentRoute::default()
+                },
+                ..AgentDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        let to = output(&mut workflow);
+        workflow
+            .connect(from, PortId::Out, agent, PortId::In)
+            .expect("input");
+        workflow
+            .connect(agent, PortId::Out, to, PortId::In)
+            .expect("output");
+        let error = workflow.validate().expect_err("external agent");
+        assert!(error.to_string().contains("External MCP"));
+
+        let mut workflow = Workflow::default();
+        let from = source(&mut workflow);
+        let routed = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                route: AgentRoute {
+                    enabled: true,
+                    ..AgentRoute::default()
+                },
+                ..AgentDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        let unrouted = workflow.add_node(
+            NodeKind::Agent(AgentDefinition::default()),
+            Point::default(),
+            None,
+        );
+        let to = output(&mut workflow);
+        workflow
+            .connect(from, PortId::Out, routed, PortId::In)
+            .expect("input");
+        workflow
+            .connect(routed, PortId::Out, to, PortId::In)
+            .expect("output");
+        let error = workflow.validate().expect_err("unrouted agent");
+        assert!(error.to_string().contains("every Agent"));
+        assert!(workflow.nodes.contains_key(&unrouted));
+    }
+
+    #[test]
+    fn routed_workflows_reject_agent_groups() {
+        let mut workflow = Workflow::default();
+        let from = source(&mut workflow);
+        let agent = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                route: AgentRoute {
+                    enabled: true,
+                    ..AgentRoute::default()
+                },
+                ..AgentDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        workflow.add_node(
+            NodeKind::AgentGroup(AgentGroupDefinition {
+                members: vec![AgentMember {
+                    agent_id: "external".into(),
+                    instructions: "work".into(),
+                }],
+                ..AgentGroupDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        let to = output(&mut workflow);
+        workflow
+            .connect(from, PortId::Out, agent, PortId::In)
+            .expect("input");
+        workflow
+            .connect(agent, PortId::Out, to, PortId::In)
+            .expect("output");
+        let error = workflow.validate().expect_err("agent group");
+        assert!(error.to_string().contains("agent groups"));
+    }
+
+    #[test]
+    fn agent_route_defaults_and_round_trips_through_serde() {
+        let legacy: AgentDefinition = serde_json::from_value(json!({
+            "base_url": "http://localhost/v1",
+            "api_key_env": "",
+            "efficient_model": "small",
+            "capable_model": "large",
+            "system_prompt": ""
+        }))
+        .expect("legacy agent");
+        assert!(!legacy.route.enabled);
+        let routed = AgentDefinition {
+            route: AgentRoute {
+                enabled: true,
+                strategy: RouteStrategy::CapableOnly,
+            },
+            ..legacy
+        };
+        let encoded = serde_json::to_value(&routed).expect("serialize");
+        let decoded: AgentDefinition = serde_json::from_value(encoded).expect("deserialize");
+        assert_eq!(decoded, routed);
+    }
+
+    #[test]
     fn cycles_duplicate_and_bad_ids_are_rejected_without_mutation() {
         let mut workflow = Workflow::default();
         let a = source(&mut workflow);
@@ -2606,6 +3841,253 @@ mod tests {
         );
         assert!(workflow.remove_node(a));
         assert!(workflow.edges.is_empty());
+    }
+
+    #[test]
+    fn orchestrator_mode_deserializes_and_legacy_mode_defaults_to_embedded() {
+        let legacy: AgentDefinition = serde_json::from_value(json!({
+            "base_url": "http://localhost/v1",
+            "api_key_env": "",
+            "efficient_model": "small",
+            "capable_model": "large",
+            "system_prompt": ""
+        }))
+        .expect("legacy agent");
+        assert_eq!(legacy.mode, AgentMode::Embedded);
+
+        let orchestrator = AgentDefinition {
+            mode: AgentMode::Orchestrator,
+            ..legacy
+        };
+        let encoded = serde_json::to_value(&orchestrator).expect("serialize orchestrator");
+        assert_eq!(encoded["mode"], "orchestrator");
+        let decoded: AgentDefinition =
+            serde_json::from_value(encoded).expect("deserialize orchestrator");
+        assert_eq!(decoded.mode, AgentMode::Orchestrator);
+    }
+
+    #[test]
+    fn orchestrator_accepts_disconnected_external_worker_and_tool_edge() {
+        let mut workflow = orchestrator_workflow();
+        let worker = workflow
+            .nodes
+            .values()
+            .find(|node| {
+                matches!(&node.kind, NodeKind::Agent(agent) if agent.mode == AgentMode::External)
+            })
+            .expect("worker")
+            .id;
+        let tool = workflow.add_node(
+            NodeKind::Tool(CommandTool::default()),
+            Point { x: 0.0, y: 320.0 },
+            None,
+        );
+        workflow
+            .connect(tool, PortId::Tools, worker, PortId::Tools)
+            .expect("worker tool edge");
+        assert!(workflow.orchestrator_id().is_some());
+        workflow.validate().expect("valid orchestrator workflow");
+    }
+
+    #[test]
+    fn orchestrator_accepts_disconnected_agent_group_worker_pool() {
+        let mut workflow = orchestrator_workflow();
+        let worker = workflow
+            .nodes
+            .values()
+            .find(|node| {
+                matches!(&node.kind, NodeKind::Agent(agent) if agent.mode == AgentMode::External)
+            })
+            .expect("worker")
+            .id;
+        assert!(workflow.remove_node(worker));
+        workflow.add_node(
+            NodeKind::AgentGroup(AgentGroupDefinition {
+                members: vec![
+                    AgentMember {
+                        agent_id: "researcher".into(),
+                        instructions: "research".into(),
+                    },
+                    AgentMember {
+                        agent_id: "reviewer".into(),
+                        instructions: "review".into(),
+                    },
+                ],
+                ..AgentGroupDefinition::default()
+            }),
+            Point { x: 0.0, y: 160.0 },
+            None,
+        );
+        workflow.validate().expect("valid worker pool");
+    }
+
+    #[test]
+    fn orchestrator_rejects_missing_duplicate_and_colliding_workers() {
+        let mut missing = orchestrator_workflow();
+        let worker = missing
+            .nodes
+            .values()
+            .find(|node| {
+                matches!(&node.kind, NodeKind::Agent(agent) if agent.mode == AgentMode::External)
+            })
+            .expect("worker")
+            .id;
+        assert!(missing.remove_node(worker));
+        assert_eq!(
+            missing.validate().expect_err("missing worker").to_string(),
+            "orchestrator workflows require at least one external worker"
+        );
+
+        let mut duplicate = orchestrator_workflow();
+        duplicate.add_node(
+            NodeKind::AgentGroup(AgentGroupDefinition {
+                members: vec![AgentMember {
+                    agent_id: "researcher".into(),
+                    instructions: "duplicate".into(),
+                }],
+                ..AgentGroupDefinition::default()
+            }),
+            Point { x: 0.0, y: 320.0 },
+            None,
+        );
+        assert_eq!(
+            duplicate
+                .validate()
+                .expect_err("duplicate worker")
+                .to_string(),
+            "orchestrator worker agent ids must be unique and differ from the coordinator"
+        );
+
+        let mut collision = orchestrator_workflow();
+        collision.add_node(
+            NodeKind::AgentGroup(AgentGroupDefinition {
+                members: vec![AgentMember {
+                    agent_id: "orchestrator".into(),
+                    instructions: "collision".into(),
+                }],
+                ..AgentGroupDefinition::default()
+            }),
+            Point { x: 0.0, y: 320.0 },
+            None,
+        );
+        assert_eq!(
+            collision
+                .validate()
+                .expect_err("coordinator collision")
+                .to_string(),
+            "orchestrator worker agent ids must be unique and differ from the coordinator"
+        );
+    }
+
+    #[test]
+    fn orchestrator_rejects_embedded_agents_and_multiple_coordinators() {
+        let mut embedded = orchestrator_workflow();
+        embedded.add_node(
+            NodeKind::Agent(AgentDefinition::default()),
+            Point { x: 320.0, y: 160.0 },
+            None,
+        );
+        assert_eq!(
+            embedded.validate().expect_err("embedded agent").to_string(),
+            "orchestrator workflows cannot contain embedded agents"
+        );
+
+        let mut multiple = orchestrator_workflow();
+        multiple.add_node(
+            NodeKind::Agent(AgentDefinition {
+                agent_id: "second".into(),
+                mode: AgentMode::Orchestrator,
+                ..AgentDefinition::default()
+            }),
+            Point { x: 320.0, y: 160.0 },
+            None,
+        );
+        assert_eq!(
+            multiple
+                .validate()
+                .expect_err("multiple coordinators")
+                .to_string(),
+            "orchestrator workflows require exactly one orchestrator"
+        );
+    }
+
+    #[test]
+    fn orchestrator_requires_coordinator_data_input_and_output() {
+        let mut missing_input = orchestrator_workflow();
+        let coordinator = missing_input.orchestrator_id().expect("coordinator");
+        missing_input
+            .edges
+            .retain(|edge| !(edge.to == coordinator && edge.to_port == PortId::In));
+        assert!(
+            missing_input
+                .validate()
+                .expect_err("missing input")
+                .to_string()
+                .contains("orchestrator requires a data input and output edge")
+        );
+
+        let mut missing_output = orchestrator_workflow();
+        let coordinator = missing_output.orchestrator_id().expect("coordinator");
+        missing_output
+            .edges
+            .retain(|edge| !(edge.from == coordinator && edge.from_port == PortId::Out));
+        assert!(
+            missing_output
+                .validate()
+                .expect_err("missing output")
+                .to_string()
+                .contains("orchestrator requires a data input and output edge")
+        );
+    }
+
+    #[test]
+    fn orchestrator_rejects_worker_data_edges() {
+        let mut incoming = orchestrator_workflow();
+        let chat = incoming
+            .nodes
+            .values()
+            .find(|node| matches!(node.kind, NodeKind::Chat { .. }))
+            .expect("chat")
+            .id;
+        let worker = incoming
+            .nodes
+            .values()
+            .find(|node| {
+                matches!(&node.kind, NodeKind::Agent(agent) if agent.mode == AgentMode::External)
+            })
+            .expect("worker")
+            .id;
+        incoming
+            .connect(chat, PortId::Out, worker, PortId::In)
+            .expect("worker input");
+        assert!(
+            incoming
+                .validate()
+                .expect_err("connected worker")
+                .to_string()
+                .contains("orchestrator workers must be disconnected from data edges")
+        );
+
+        let mut outgoing = orchestrator_workflow();
+        let worker = outgoing
+            .nodes
+            .values()
+            .find(|node| {
+                matches!(&node.kind, NodeKind::Agent(agent) if agent.mode == AgentMode::External)
+            })
+            .expect("worker")
+            .id;
+        let extra_output = output(&mut outgoing);
+        outgoing
+            .connect(worker, PortId::Out, extra_output, PortId::In)
+            .expect("worker output");
+        assert!(
+            outgoing
+                .validate()
+                .expect_err("connected worker")
+                .to_string()
+                .contains("orchestrator workers must be disconnected from data edges")
+        );
     }
 
     #[test]

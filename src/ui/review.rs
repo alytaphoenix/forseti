@@ -9,21 +9,105 @@ use crate::{
     ui::style,
 };
 
+pub const PLAN_LINE_CAP: usize = 500;
+pub const DIFF_FILE_CAP: usize = 20;
+pub const DIFF_LINE_CAP: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactCounts {
+    pub displayed_lines: usize,
+    pub total_lines: usize,
+    pub displayed_files: usize,
+    pub total_files: usize,
+}
+
+pub fn artifact_counts(content: &ReviewContent) -> ArtifactCounts {
+    match content {
+        ReviewContent::Plan { text } => {
+            let total_lines = text.lines().count();
+            ArtifactCounts {
+                displayed_lines: total_lines.min(PLAN_LINE_CAP),
+                total_lines,
+                displayed_files: 0,
+                total_files: 0,
+            }
+        }
+        ReviewContent::Diff(snapshot) => {
+            let total_lines = snapshot
+                .files
+                .iter()
+                .flat_map(|file| &file.hunks)
+                .map(|hunk| hunk.lines.len())
+                .sum();
+            let mut displayed_lines = 0;
+            let mut displayed_files = 0;
+            for file in snapshot.files.iter().take(DIFF_FILE_CAP) {
+                if displayed_lines >= DIFF_LINE_CAP {
+                    break;
+                }
+                displayed_files += 1;
+                for _line in file.hunks.iter().flat_map(|hunk| &hunk.lines) {
+                    if displayed_lines >= DIFF_LINE_CAP {
+                        break;
+                    }
+                    displayed_lines += 1;
+                }
+            }
+            ArtifactCounts {
+                displayed_lines,
+                total_lines,
+                displayed_files,
+                total_files: snapshot.files.len(),
+            }
+        }
+    }
+}
+
+pub fn truncation_summary(content: &ReviewContent) -> Option<String> {
+    let counts = artifact_counts(content);
+    match content {
+        ReviewContent::Plan { .. } if counts.displayed_lines < counts.total_lines => Some(format!(
+            "Showing {} of {} lines",
+            counts.displayed_lines, counts.total_lines
+        )),
+        ReviewContent::Diff(_)
+            if counts.displayed_lines < counts.total_lines
+                || counts.displayed_files < counts.total_files =>
+        {
+            Some(format!(
+                "Showing {} of {} diff lines in {} of {} files",
+                counts.displayed_lines,
+                counts.total_lines,
+                counts.displayed_files,
+                counts.total_files
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub fn view(app: &Forseti) -> Element<'_, Message> {
     let available = app
+        .active_tab()
         .runtime_reviews
         .iter()
-        .filter(|review| Some(review.task_id) == app.selected_task)
+        .filter(|review| Some(review.task_id) == app.active_tab().selected_task)
         .collect::<Vec<_>>();
     if available.is_empty() {
         return style::empty_state("Plan & diff review", "No review artifacts yet.");
     }
     let selected = app
+        .active_tab()
         .selected_review
         .and_then(|id| available.iter().find(|review| review.id == id))
         .copied()
         .or_else(|| available.last().copied())
         .expect("checked reviews");
+    let tab = app.active_tab();
+    let submitting = tab.review_submission.is_some();
+    let pending =
+        selected.status == ReviewStatus::Pending && app.selected_is_owned() && !submitting;
+
     let mut header = row![]
         .spacing(style::SPACE_SM)
         .align_y(iced::Alignment::Center);
@@ -49,23 +133,23 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     let mut content = column![].spacing(2).width(Length::Fill);
     match &selected.content {
         ReviewContent::Plan { text } => {
-            for (index, line) in text.lines().take(500).enumerate() {
+            for (index, line) in text.lines().take(PLAN_LINE_CAP).enumerate() {
                 let anchor = ReviewAnchor::PlanLine {
                     line: index as u32 + 1,
                 };
                 content = content.push(anchor_row(
                     format!("{:>4}", index + 1),
                     line.to_owned(),
-                    selected.status == ReviewStatus::Pending,
+                    pending,
                     anchor,
-                    app.review_anchor.as_ref(),
+                    tab.review_anchor.as_ref(),
                 ));
             }
         }
         ReviewContent::Diff(snapshot) => {
             let mut rendered = 0;
-            for file in snapshot.files.iter().take(20) {
-                if rendered >= 500 {
+            for file in snapshot.files.iter().take(DIFF_FILE_CAP) {
+                if rendered >= DIFF_LINE_CAP {
                     break;
                 }
                 let anchor = ReviewAnchor::DiffFile {
@@ -74,18 +158,21 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 content = content.push(anchor_row(
                     "file".to_owned(),
                     format!("{} (accepts a file comment)", file.path.display()),
-                    selected.status == ReviewStatus::Pending,
+                    pending,
                     anchor,
-                    app.review_anchor.as_ref(),
+                    tab.review_anchor.as_ref(),
                 ));
-                for (hunk_index, hunk) in file.hunks.iter().enumerate() {
+                for hunk in &file.hunks {
+                    if rendered >= DIFF_LINE_CAP {
+                        break;
+                    }
                     content = content.push(
                         text(hunk.header.clone())
                             .size(style::TEXT_MONO)
                             .font(style::monospace())
                             .color(style::TEXT_DIM),
                     );
-                    for line in hunk.lines.iter().take(500 - rendered.min(500)) {
+                    for line in hunk.lines.iter().take(DIFF_LINE_CAP - rendered) {
                         rendered += 1;
                         let (side, number) = match line.kind {
                             DiffLineKind::Added => (DiffSide::New, line.new_line),
@@ -101,16 +188,44 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                         content = content.push(anchor_row(
                             format!("{number:>4}"),
                             format!("{}{}", prefix(line.kind), line.text),
-                            selected.status == ReviewStatus::Pending,
+                            pending,
                             anchor,
-                            app.review_anchor.as_ref(),
+                            tab.review_anchor.as_ref(),
                         ));
                     }
-                    let _ = hunk_index;
                 }
             }
         }
     }
+
+    let mut artifact_controls = column![].spacing(style::SPACE_SM).width(Length::Fill);
+    if let Some(summary) = truncation_summary(&selected.content) {
+        artifact_controls = artifact_controls.push(
+            text(summary)
+                .size(style::TEXT_SECONDARY)
+                .color(style::WARNING),
+        );
+    }
+    let copy_label = match selected.kind {
+        ReviewKind::Plan => "Copy full plan",
+        ReviewKind::Diff => "Copy full diff",
+    };
+    let mut copy_row = row![style::pill(
+        copy_label,
+        style::secondary_button,
+        Some(Message::CopyReviewArtifact(selected.id)),
+    ),]
+    .spacing(style::SPACE_SM)
+    .align_y(iced::Alignment::Center);
+    if let Some(notice) = &tab.action_notice {
+        copy_row = copy_row.push(
+            text(notice.clone())
+                .size(style::TEXT_SECONDARY)
+                .color(style::SUCCESS),
+        );
+    }
+    artifact_controls = artifact_controls.push(copy_row);
+
     let mut comments = column![].spacing(style::SPACE_XS);
     for comment in &selected.comments {
         comments = comments.push(
@@ -125,32 +240,62 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
             .style(style::card_style),
         );
     }
-    let pending = selected.status == ReviewStatus::Pending && app.selected_is_attached();
-    let composer = row![
-        text_input("Line or overall comment…", &app.comment_draft)
-            .on_input(Message::CommentDraft)
-            .padding(style::SPACE_SM)
-            .width(Length::Fill),
-        button(text("Comment").size(style::TEXT_BODY))
-            .padding(style::BUTTON_PADDING)
-            .style(style::secondary_button)
-            .on_press_maybe(
-                (pending && app.review_anchor.is_some()).then_some(Message::AddReviewComment)
-            ),
+
+    let can_comment =
+        pending && tab.review_anchor.is_some() && !tab.comment_draft.trim().is_empty();
+    let comment_input = text_input("Select a line, then add a comment…", &tab.comment_draft)
+        .padding(style::SPACE_SM)
+        .width(Length::Fill);
+    let comment_input = if submitting {
+        comment_input
+    } else {
+        comment_input.on_input(Message::CommentDraft)
+    };
+    let anchor_caption = tab
+        .review_anchor
+        .as_ref()
+        .map(|anchor| format!("Selected anchor: {anchor:?}"))
+        .unwrap_or_else(|| "No line selected".to_owned());
+    let composer = column![
+        text(anchor_caption)
+            .size(style::TEXT_OVERLINE)
+            .color(style::TEXT_DIM),
+        row![
+            comment_input,
+            button(text("Comment").size(style::TEXT_BODY))
+                .padding(style::BUTTON_PADDING)
+                .style(style::secondary_button)
+                .on_press_maybe(can_comment.then_some(Message::AddReviewComment)),
+        ]
+        .spacing(style::SPACE_SM)
+        .align_y(iced::Alignment::Center),
     ]
-    .spacing(style::SPACE_SM)
-    .align_y(iced::Alignment::Center);
-    let decision = row![
-        button(text("Approve").size(style::TEXT_BODY))
-            .padding(style::BUTTON_PADDING)
-            .style(style::primary_button)
-            .on_press_maybe(pending.then_some(Message::ReviewDecision(selected.id, true))),
-        button(text("Request changes").size(style::TEXT_BODY))
-            .padding(style::BUTTON_PADDING)
-            .style(style::danger_button)
-            .on_press_maybe(pending.then_some(Message::ReviewDecision(selected.id, false))),
+    .spacing(style::SPACE_XS);
+
+    let decision_note_input = text_input("Decision note (optional)", &tab.decision_note)
+        .padding(style::SPACE_SM)
+        .width(Length::Fill);
+    let decision_note_input = if submitting {
+        decision_note_input
+    } else {
+        decision_note_input.on_input(Message::DecisionNote)
+    };
+    let decision = column![
+        style::field_label("Decision note (optional)"),
+        decision_note_input,
+        row![
+            button(text("Approve").size(style::TEXT_BODY))
+                .padding(style::BUTTON_PADDING)
+                .style(style::primary_button)
+                .on_press_maybe(pending.then_some(Message::ReviewDecision(selected.id, true))),
+            button(text("Request changes").size(style::TEXT_BODY))
+                .padding(style::BUTTON_PADDING)
+                .style(style::danger_button)
+                .on_press_maybe(pending.then_some(Message::ReviewDecision(selected.id, false))),
+        ]
+        .spacing(style::SPACE_SM),
     ]
-    .spacing(style::SPACE_SM);
+    .spacing(style::SPACE_XS);
 
     column![
         header,
@@ -160,8 +305,9 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         })
         .size(style::TEXT_OVERLINE)
         .color(style::TEXT_DIM),
+        artifact_controls,
         scrollable(content).height(Length::Fill),
-        comments,
+        scrollable(comments).height(Length::Fixed(80.0)),
         composer,
         decision,
     ]

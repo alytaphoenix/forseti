@@ -18,10 +18,12 @@ Forseti governs tool side effects routed through its broker. It does not contain
 
 ## Workflow boundaries and sections
 
-Every workflow has exactly one **Start** and one **End** — or neither, for graphs
-that are only ever run by hand.
-
-- **Start** is addressed either to an external agent or to chat, and declares up to
+ Every workflow has exactly one **Start** and one **End** — or neither, for graphs
+ that are only ever run by hand. A **Webhook Trigger** is a separate source boundary:
+ one trigger, no Start, and at most one End. An authenticated localhost POST starts a
+ durable run with the request body as text.
+ 
+ - **Start** is addressed either to an external agent or to chat, and declares up to
   four typed inputs — Text, File, Image, JSON. Each declared input is an output port
   on the block, so only the values a workflow actually declares reach its blocks.
 - **End** uses the same channel as its Start and carries one text input: that is what
@@ -109,6 +111,7 @@ cargo run --example review_agent -- \
 
 The broker exposes the agent's snapshotted tools plus:
 
+- `forseti_orchestrator_workers` (advertised to the orchestrator)
 - `forseti_current_tasks`
 - `forseti_complete`
 - `forseti_fail`
@@ -119,6 +122,24 @@ The broker exposes the agent's snapshotted tools plus:
 - `forseti_collect_tasks`
 
 Ordinary tool calls use `{ "task_id": "<uuid>", "arguments": { ... } }`. Denied, disconnected, deferred, review-frozen, rejected, interrupted, and unknown calls return MCP tool errors, never fabricated success.
+
+In orchestrator workflows, `forseti_orchestrator_workers`, `forseti_delegate`, `forseti_start_tasks`, and `forseti_collect_tasks` are coordinator-only. Non-coordinators receive `only the orchestrator may control delegation`; workers retain `forseti_current_tasks`, completion/failure, review, and ordinary brokered tool access.
+
+## Orchestrator mode and host integrations
+
+An **Orchestrator** workflow has one coordinator on the active data path (`Chat` or `Start` → Orchestrator → Text Output/End) and one or more disconnected **External MCP Agent** or **AgentGroup** declarations that form its worker catalog. The coordinator discovers those workers with `forseti_orchestrator_workers`, creates durable child groups through the existing delegation runtime, collects their results, and completes the graph. Worker declarations do not schedule graph runs themselves. Orchestrator workflows require exactly one coordinator, no embedded agents, at least one external worker, unique worker IDs that differ from the coordinator ID, data input and output edges on the coordinator, and no data edges on worker declarations (tool edges are allowed).
+
+All five host packages use the existing `forseti-mcp` stdio server and the three explicit values copied from Forseti **Activity**: `FORSETI_DATABASE`, `FORSETI_RUN_ID`, and `FORSETI_AGENT_ID`.
+
+- [T3 Code](plugins/t3code/README.md) — MCP settings imported through Settings → Tools.
+- [Orca](plugins/orca/README.md) — declarative manifest v2 `contributes.mcpServers`.
+- [Herdr](plugins/herdr/README.md) — executable action that writes workspace-local `.mcp.json`.
+- [OpenCode](plugins/opencode/README.md) — native server plugin using `ctx.mcp.transform`.
+- [pi](plugins/pi/README.md) — native extension using `pi.registerMcpServer`.
+
+After changing run or agent values, refresh the host session: start a new T3 Code or Orca session, restart the Herdr agent, run `opencode service restart` (or launch with `opencode --standalone`), and quit/relaunch pi.
+
+Forseti governs brokered calls routed through its broker. It does not govern or sandbox an unsandboxed host agent's built-in shell, filesystem, credentials, or direct network access; those tools run with the host agent's own permissions.
 
 ## Persistence and recovery
 

@@ -23,6 +23,7 @@ const NODE_RADIUS: f32 = 12.0;
 const PORT_RADIUS: f32 = 6.0;
 const PORT_START: f32 = 64.0;
 const PORT_GAP: f32 = 22.0;
+const PORT_DENSE_GAP: f32 = 14.0;
 /// Smallest frame a section can be resized to: two blocks side by side with room
 /// for their ports.
 const SECTION_MIN_WIDTH: f32 = 240.0;
@@ -95,7 +96,7 @@ impl<'a> CanvasProgram<'a> {
     }
 
     fn world(&self, screen: Point) -> Point {
-        let viewport = &self.app.workflow.viewport;
+        let viewport = &self.app.active_tab().workflow.viewport;
         Point::new(
             (screen.x - viewport.x) / viewport.zoom,
             (screen.y - viewport.y) / viewport.zoom,
@@ -104,6 +105,7 @@ impl<'a> CanvasProgram<'a> {
 
     fn node_at(&self, world: Point) -> Option<NodeId> {
         self.app
+            .active_tab()
             .workflow
             .nodes
             .values()
@@ -118,56 +120,62 @@ impl<'a> CanvasProgram<'a> {
     }
 
     fn port_at(&self, world: Point, outputs: bool) -> Option<(NodeId, PortId)> {
-        for node in self.app.workflow.nodes.values().rev() {
+        let mut nearest: Option<(f32, NodeId, PortId)> = None;
+        for node in self.app.active_tab().workflow.nodes.values().rev() {
             let ports = if outputs {
                 node.kind.outputs()
             } else {
                 node.kind.inputs()
             };
             for (index, port) in ports.iter().enumerate() {
-                let position = port_position(node, port.id, !outputs, index);
-                if position.distance(world) <= PORT_RADIUS + 5.0 {
-                    return Some((node.id, port.id));
+                let position = port_position(node, port.id, !outputs, index, ports.len());
+                let distance = position.distance(world);
+                if distance <= PORT_RADIUS + 5.0
+                    && nearest.map(|(best, _, _)| distance < best).unwrap_or(true)
+                {
+                    nearest = Some((distance, node.id, port.id));
                 }
             }
         }
-        None
+        nearest.map(|(_, id, port)| (id, port))
     }
 
     fn edge_at(&self, world: Point) -> Option<Edge> {
-        self.app.workflow.edges.iter().copied().find(|edge| {
-            let Some((from, from_index, to, to_index)) = self.edge_positions(edge) else {
-                return false;
-            };
-            distance_to_bezier(
-                from,
-                control_points(from, to).0,
-                control_points(from, to).1,
-                to,
-                world,
-            ) < 7.0
-                && from_index < usize::MAX
-                && to_index < usize::MAX
-        })
+        self.app
+            .active_tab()
+            .workflow
+            .edges
+            .iter()
+            .copied()
+            .find(|edge| {
+                let Some((from, from_index, to, to_index)) = self.edge_positions(edge) else {
+                    return false;
+                };
+                distance_to_bezier(
+                    from,
+                    control_points(from, to).0,
+                    control_points(from, to).1,
+                    to,
+                    world,
+                ) < 7.0
+                    && from_index < usize::MAX
+                    && to_index < usize::MAX
+            })
     }
 
     fn edge_positions(&self, edge: &Edge) -> Option<(Point, usize, Point, usize)> {
-        let from = self.app.workflow.nodes.get(&edge.from)?;
-        let to = self.app.workflow.nodes.get(&edge.to)?;
-        let from_index = from
-            .kind
-            .outputs()
+        let from = self.app.active_tab().workflow.nodes.get(&edge.from)?;
+        let to = self.app.active_tab().workflow.nodes.get(&edge.to)?;
+        let from_ports = from.kind.outputs();
+        let to_ports = to.kind.inputs();
+        let from_index = from_ports
             .iter()
             .position(|port| port.id == edge.from_port)?;
-        let to_index = to
-            .kind
-            .inputs()
-            .iter()
-            .position(|port| port.id == edge.to_port)?;
+        let to_index = to_ports.iter().position(|port| port.id == edge.to_port)?;
         Some((
-            port_position(from, edge.from_port, false, from_index),
+            port_position(from, edge.from_port, false, from_index, from_ports.len()),
             from_index,
-            port_position(to, edge.to_port, true, to_index),
+            port_position(to, edge.to_port, true, to_index, to_ports.len()),
             to_index,
         ))
     }
@@ -175,13 +183,17 @@ impl<'a> CanvasProgram<'a> {
     /// Section frames are the last thing a click can land on before empty canvas,
     /// and the frame painted last (highest id) is the one that takes the hit.
     fn section_at(&self, world: Point) -> Option<(&Section, SectionPart)> {
-        hit_section(self.app.workflow.sections.values().rev(), world)
+        hit_section(
+            self.app.active_tab().workflow.sections.values().rev(),
+            world,
+        )
     }
 
     /// Derived section state, only while a run is attached; `None` means the frame
     /// is drawn with the idle palette.
     fn section_status(&self, id: SectionId) -> Option<SectionStatus> {
         self.app
+            .active_tab()
             .runner
             .as_ref()
             .map(|runner| runner.section_status(id))
@@ -195,13 +207,22 @@ impl Program<Message> for CanvasProgram<'_> {
         &self,
         state: &mut Self::State,
         event: &Event,
-        _bounds: Rectangle,
+        bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        if self.app.modal.is_some() {
+            if state.drag.is_some() || state.pending.is_some() {
+                state.drag = None;
+                state.pending = None;
+                state.cache.clear();
+            }
+            return None;
+        }
         match event {
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                state.cursor = *position;
-                let world = self.world(*position);
+                let position = Point::new(position.x - bounds.x, position.y - bounds.y);
+                state.cursor = position;
+                let world = self.world(position);
                 if let Some(drag) = state.drag {
                     match drag {
                         Drag::Node { id, offset } => {
@@ -228,7 +249,8 @@ impl Program<Message> for CanvasProgram<'_> {
                             );
                         }
                         Drag::SectionResize { id, anchor } => {
-                            let Some(section) = self.app.workflow.sections.get(&id) else {
+                            let Some(section) = self.app.active_tab().workflow.sections.get(&id)
+                            else {
                                 return Some(canvas::Action::request_redraw().and_capture());
                             };
                             let rect = resized(section.rect, world, anchor);
@@ -241,7 +263,7 @@ impl Program<Message> for CanvasProgram<'_> {
                             last_screen,
                             start_viewport,
                         } => {
-                            let delta = *position - last_screen;
+                            let delta = position - last_screen;
                             let viewport = Viewport {
                                 x: start_viewport.x + delta.x,
                                 y: start_viewport.y + delta.y,
@@ -267,7 +289,7 @@ impl Program<Message> for CanvasProgram<'_> {
                 Some(canvas::Action::request_redraw())
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let Some(position) = cursor.position() else {
+                let Some(position) = cursor.position_in(bounds) else {
                     return None;
                 };
                 let world = self.world(position);
@@ -277,7 +299,7 @@ impl Program<Message> for CanvasProgram<'_> {
                     return Some(canvas::Action::request_redraw().and_capture());
                 }
                 if let Some(id) = self.node_at(world) {
-                    let node = self.app.workflow.nodes.get(&id)?;
+                    let node = self.app.active_tab().workflow.nodes.get(&id)?;
                     let in_header = world.y <= node.position.y + HEADER_HEIGHT;
                     if in_header {
                         state.drag = Some(Drag::Node {
@@ -324,12 +346,15 @@ impl Program<Message> for CanvasProgram<'_> {
                 }
                 state.drag = Some(Drag::Pan {
                     last_screen: position,
-                    start_viewport: self.app.workflow.viewport,
+                    start_viewport: self.app.active_tab().workflow.viewport,
                 });
                 Some(canvas::Action::publish(Message::CanvasClearSelection).and_capture())
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                let Some(position) = cursor.position() else {
+                let Some(position) = cursor
+                    .position()
+                    .map(|point| Point::new(point.x - bounds.x, point.y - bounds.y))
+                else {
                     return None;
                 };
                 if let Some((from, from_port)) = state.pending.take() {
@@ -352,7 +377,7 @@ impl Program<Message> for CanvasProgram<'_> {
                 Some(canvas::Action::request_redraw())
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let Some(position) = cursor.position() else {
+                let Some(position) = cursor.position_in(bounds) else {
                     return None;
                 };
                 let lines = match delta {
@@ -362,7 +387,7 @@ impl Program<Message> for CanvasProgram<'_> {
                 if lines.abs() < f32::EPSILON {
                     return None;
                 }
-                let old = &self.app.workflow.viewport;
+                let old = &self.app.active_tab().workflow.viewport;
                 let zoom = (old.zoom * (1.0 + lines * 0.12)).clamp(0.25, 2.5);
                 let world = self.world(position);
                 let viewport = Viewport {
@@ -407,15 +432,15 @@ impl Program<Message> for CanvasProgram<'_> {
             state.revision.set(self.app.canvas_revision);
         }
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            draw_grid(frame, bounds, &self.app.workflow.viewport);
+            draw_grid(frame, bounds, &self.app.active_tab().workflow.viewport);
             frame.translate(Vector::new(
-                self.app.workflow.viewport.x,
-                self.app.workflow.viewport.y,
+                self.app.active_tab().workflow.viewport.x,
+                self.app.active_tab().workflow.viewport.y,
             ));
-            frame.scale(self.app.workflow.viewport.zoom);
+            frame.scale(self.app.active_tab().workflow.viewport.zoom);
 
-            for section in self.app.workflow.sections.values() {
-                let selected = self.app.selected_section == Some(section.id);
+            for section in self.app.active_tab().workflow.sections.values() {
+                let selected = self.app.active_tab().selected_section == Some(section.id);
                 let (fill, border, border_width) =
                     frame_paint(selected, self.section_status(section.id));
                 let origin = Point::new(section.rect.x, section.rect.y);
@@ -456,7 +481,7 @@ impl Program<Message> for CanvasProgram<'_> {
                 });
             }
 
-            for edge in &self.app.workflow.edges {
+            for edge in &self.app.active_tab().workflow.edges {
                 let Some((from, from_index, to, to_index)) = self.edge_positions(edge) else {
                     continue;
                 };
@@ -466,7 +491,7 @@ impl Program<Message> for CanvasProgram<'_> {
                     builder.move_to(from);
                     builder.bezier_curve_to(c1, c2, to);
                 });
-                let (color, width) = if self.app.selected_edge == Some(*edge) {
+                let (color, width) = if self.app.active_tab().selected_edge == Some(*edge) {
                     (style::PINK, 3.0)
                 } else {
                     (style::NEUTRAL, 2.0)
@@ -478,20 +503,16 @@ impl Program<Message> for CanvasProgram<'_> {
             }
 
             if let Some((from, from_port)) = state.pending {
-                if let Some(node) = self.app.workflow.nodes.get(&from) {
-                    if let Some(index) = node
-                        .kind
-                        .outputs()
-                        .iter()
-                        .position(|port| port.id == from_port)
-                    {
-                        let start = port_position(node, from_port, false, index);
+                if let Some(node) = self.app.active_tab().workflow.nodes.get(&from) {
+                    let ports = node.kind.outputs();
+                    if let Some(index) = ports.iter().position(|port| port.id == from_port) {
+                        let start = port_position(node, from_port, false, index, ports.len());
                         let end = state.cursor;
                         let end_world = Point::new(
-                            (end.x - self.app.workflow.viewport.x)
-                                / self.app.workflow.viewport.zoom,
-                            (end.y - self.app.workflow.viewport.y)
-                                / self.app.workflow.viewport.zoom,
+                            (end.x - self.app.active_tab().workflow.viewport.x)
+                                / self.app.active_tab().workflow.viewport.zoom,
+                            (end.y - self.app.active_tab().workflow.viewport.y)
+                                / self.app.active_tab().workflow.viewport.zoom,
                         );
                         let (c1, c2) = control_points(start, end_world);
                         let mut path = Path::new(|builder| {
@@ -506,8 +527,8 @@ impl Program<Message> for CanvasProgram<'_> {
                 }
             }
 
-            for node in self.app.workflow.nodes.values() {
-                let selected = self.app.selected_node == Some(node.id);
+            for node in self.app.active_tab().workflow.nodes.values() {
+                let selected = self.app.active_tab().selected_node == Some(node.id);
                 let node_origin = Point::new(node.position.x, node.position.y);
                 let body = Path::rounded_rectangle(
                     node_origin,
@@ -565,8 +586,9 @@ impl Program<Message> for CanvasProgram<'_> {
                     ..Text::default()
                 });
 
-                for (index, port) in node.kind.inputs().iter().enumerate() {
-                    let position = port_position(node, port.id, true, index);
+                let input_ports = node.kind.inputs();
+                for (index, port) in input_ports.iter().enumerate() {
+                    let position = port_position(node, port.id, true, index, input_ports.len());
                     draw_port(
                         frame,
                         position,
@@ -574,14 +596,27 @@ impl Program<Message> for CanvasProgram<'_> {
                         state.hover == Some((node.id, port.id)),
                     );
                 }
-                for (index, port) in node.kind.outputs().iter().enumerate() {
-                    let position = port_position(node, port.id, false, index);
+                let output_ports = node.kind.outputs();
+                for (index, port) in output_ports.iter().enumerate() {
+                    let position = port_position(node, port.id, false, index, output_ports.len());
                     draw_port(
                         frame,
                         position,
                         port.data_type,
                         state.hover == Some((node.id, port.id)),
                     );
+                    if state.hover == Some((node.id, port.id))
+                        && let Some(name) = node.kind.output_port_name(port.id)
+                    {
+                        frame.fill_text(Text {
+                            content: name,
+                            position: Point::new(position.x + 12.0, position.y - 8.0),
+                            color: style::TEXT,
+                            size: 11.0.into(),
+                            max_width: 220.0,
+                            ..Text::default()
+                        });
+                    }
                 }
 
                 if let Some(run) = self.app.node_run(node.id) {
@@ -766,14 +801,21 @@ fn draw_port(frame: &mut canvas::Frame, position: Point, data_type: DataType, ho
     );
 }
 
-fn port_position(node: &crate::model::Node, _port: PortId, input: bool, index: usize) -> Point {
+fn port_position(
+    node: &crate::model::Node,
+    _port: PortId,
+    input: bool,
+    index: usize,
+    count: usize,
+) -> Point {
+    let gap = if count > 4 { PORT_DENSE_GAP } else { PORT_GAP };
     Point::new(
         if input {
             node.position.x
         } else {
             node.position.x + NODE_WIDTH
         },
-        node.position.y + PORT_START + index as f32 * PORT_GAP,
+        node.position.y + PORT_START + index as f32 * gap,
     )
 }
 
@@ -905,5 +947,125 @@ mod tests {
         let failed = frame_paint(false, Some(SectionStatus::Failed));
         assert_eq!(fade(style::ERROR, 0.6), failed.1);
         assert_ne!(running.1, idle.1);
+    }
+
+    #[test]
+    fn dense_decision_and_logic_ports_hit_their_exact_variant() {
+        let (mut app, _) = crate::app::boot();
+        let mut definition = crate::model::DecisionDefinition::default();
+        for index in definition.options.len()..crate::model::MAX_DECISION_OPTIONS {
+            definition.options.push(crate::model::DecisionOption {
+                id: format!("branch{index}"),
+                description: String::new(),
+            });
+        }
+        let decision = app.active_tab_mut().workflow.add_node(
+            crate::model::NodeKind::Decision(definition),
+            crate::model::Point::default(),
+            None,
+        );
+        app.active_tab_mut().selected_node = Some(decision);
+        {
+            let program = CanvasProgram::new(&app);
+            let node = &app.active_tab().workflow.nodes[&decision];
+            let ports = node.kind.outputs();
+            assert!(ports.len() > 4, "dense port spacing should be active");
+            for (index, port) in ports.iter().enumerate() {
+                let position = port_position(node, port.id, false, index, ports.len());
+                assert_eq!(program.port_at(position, true), Some((decision, port.id)));
+            }
+        }
+
+        if let Some(node) = app.active_tab_mut().workflow.nodes.get_mut(&decision)
+            && let crate::model::NodeKind::Decision(definition) = &mut node.kind
+        {
+            definition.mode = crate::model::DecisionMode::Logic;
+        }
+        let program = CanvasProgram::new(&app);
+        let node = &app.active_tab().workflow.nodes[&decision];
+        for (index, port) in node.kind.outputs().iter().enumerate() {
+            let position = port_position(node, port.id, false, index, node.kind.outputs().len());
+            assert_eq!(program.port_at(position, true), Some((decision, port.id)));
+        }
+    }
+
+    #[test]
+    fn canvas_presses_ignore_outside_controls_and_use_local_hit_positions() {
+        let (mut app, _) = crate::app::boot();
+        let node_id = app.active_tab_mut().workflow.add_node(
+            crate::model::NodeKind::TextOutput,
+            crate::model::Point { x: 120.0, y: 90.0 },
+            None,
+        );
+        app.active_tab_mut().selected_node = None;
+        let program = CanvasProgram::new(&app);
+        let bounds = Rectangle {
+            x: 300.0,
+            y: 200.0,
+            width: 700.0,
+            height: 500.0,
+        };
+        let mut state = CanvasState::default();
+        let outside = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert!(
+            program
+                .update(
+                    &mut state,
+                    &outside,
+                    bounds,
+                    mouse::Cursor::Available(Point::new(40.0, 60.0)),
+                )
+                .is_none()
+        );
+        assert!(state.drag.is_none());
+
+        let inside = program.update(
+            &mut state,
+            &outside,
+            bounds,
+            mouse::Cursor::Available(Point::new(bounds.x + 150.0, bounds.y + 110.0)),
+        );
+        let (message, _, _) = inside.expect("node hit").into_inner();
+        assert!(matches!(message, Some(Message::CanvasSelectNode(id)) if id == node_id));
+    }
+
+    #[test]
+    fn modal_blocks_canvas_wheel_and_press_interactions() {
+        let (mut app, _) = crate::app::boot();
+        app.modal = Some(crate::app::ModalKind::Settings);
+        let viewport = app.active_tab().workflow.viewport;
+        let program = CanvasProgram::new(&app);
+        let bounds = Rectangle {
+            x: 280.0,
+            y: 140.0,
+            width: 700.0,
+            height: 500.0,
+        };
+        let cursor = mouse::Cursor::Available(Point::new(bounds.x + 200.0, bounds.y + 200.0));
+        let mut state = CanvasState::default();
+        assert!(
+            program
+                .update(
+                    &mut state,
+                    &Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Lines { x: 0.0, y: 2.0 },
+                    }),
+                    bounds,
+                    cursor,
+                )
+                .is_none()
+        );
+        assert!(
+            program
+                .update(
+                    &mut state,
+                    &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    bounds,
+                    cursor,
+                )
+                .is_none()
+        );
+        assert_eq!(app.active_tab().workflow.viewport, viewport);
+        assert!(state.drag.is_none());
     }
 }
