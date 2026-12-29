@@ -191,7 +191,7 @@ Add explicit **In From Agent** start and **Out To Agent** stop blocks so a saved
 
 ## Verification
 
-Run from `/Users/alytaphoenix/repos/forseti` after the final edit:
+Run from `~/repos/forseti` after the final edit:
 
 ```sh
 cargo test --lib agent_boundary

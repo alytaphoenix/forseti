@@ -158,7 +158,7 @@ only reach the agent when the gate closes. Three settled design decisions:
 
 ## Verification
 
-Run from `/Users/alytaphoenix/repos/forseti` after the final edit:
+Run from `~/repos/forseti` after the final edit:
 
 ```sh
 cargo test --lib review
