@@ -3548,9 +3548,28 @@ fn apply_activity_to_tab(
                 .or_else(|| tab.runtime_tasks.first())
                 .map(|task| task.id);
         }
+        // Keep the selected review aligned with what the panels display:
+        // drop selections that no longer exist or belong to another task,
+        // and default to the review the views fall back to (the selected
+        // task's latest) so handlers act on what the user sees instead of
+        // silently no-oping.
+        let selected_task = tab.selected_task;
         tab.selected_review = tab
             .selected_review
-            .filter(|id| tab.runtime_reviews.iter().any(|review| review.id == *id));
+            .filter(|id| {
+                tab.runtime_reviews
+                    .iter()
+                    .any(|review| review.id == *id && Some(review.task_id) == selected_task)
+            })
+            .or_else(|| {
+                selected_task.and_then(|task_id| {
+                    tab.runtime_reviews
+                        .iter()
+                        .filter(|review| review.task_id == task_id)
+                        .last()
+                        .map(|review| review.id)
+                })
+            });
     }
     let _ = selected_run;
 }
@@ -6735,9 +6754,11 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
             if app.active_tab().review_submission.is_some() {
                 return Task::none();
             }
-            let (Some(store), Some(review_id)) =
-                (app.store.clone(), app.active_tab().selected_review)
-            else {
+            let Some(store) = app.store.clone() else {
+                return Task::none();
+            };
+            let Some(review_id) = app.active_tab().selected_review else {
+                app.push_error("select a review version before commenting");
                 return Task::none();
             };
             let pending_owned = app.active_tab().runtime_reviews.iter().any(|review| {
@@ -11493,6 +11514,84 @@ mod tests {
                 thread_id
             })
         );
+    }
+
+    #[test]
+    fn activity_refresh_aligns_selected_review_with_the_displayed_review() {
+        let mut app = isolated_test_app();
+        let tab_id = app.active_tab;
+        let run_id = RunId(uuid::Uuid::new_v4());
+        let other_run_task = TaskId(uuid::Uuid::new_v4());
+        let mut task = TaskRecord::new(
+            crate::model::GroupId(uuid::Uuid::new_v4()),
+            run_id,
+            None,
+            None,
+            0,
+            "agent-1".to_owned(),
+            "task".to_owned(),
+            "instructions".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            ReviewRequirements::default(),
+        );
+        task.stage = crate::task::TaskStage::Active;
+        let task_id = task.id;
+
+        let review = |id: ReviewId, task_id: TaskId, version: u64| ReviewRecord {
+            format_version: crate::review::REVIEW_FORMAT_VERSION,
+            revision: 1,
+            id,
+            task_id,
+            kind: ReviewKind::Plan,
+            version,
+            content: crate::review::ReviewContent::Plan {
+                text: "plan".into(),
+            },
+            status: crate::review::ReviewStatus::Pending,
+            overall_note: String::new(),
+            comments: Vec::new(),
+            threads: Vec::new(),
+        };
+        let v1 = review(ReviewId(uuid::Uuid::new_v4()), task_id, 1);
+        let v2 = review(ReviewId(uuid::Uuid::new_v4()), task_id, 2);
+        let other = review(ReviewId(uuid::Uuid::new_v4()), other_run_task, 1);
+        let v1_id = v1.id;
+        let v2_id = v2.id;
+        let other_id = other.id;
+
+        let activity = BTreeMap::from([(
+            run_id,
+            crate::store::RunActivity {
+                tasks: vec![task],
+                reviews: vec![v1, v2, other],
+                ..Default::default()
+            },
+        )]);
+        let apply = |app: &mut Forseti| {
+            apply_activity_to_tab(tab_id, &[], &BTreeMap::new(), &activity, app);
+        };
+
+        // No explicit selection: defaults to the selected task's latest
+        // review — the one the panels display via their fallback.
+        {
+            let tab = app.active_tab_mut();
+            tab.selected_run = Some(run_id);
+            tab.selected_task = Some(task_id);
+            tab.selected_review = None;
+        }
+        apply(&mut app);
+        assert_eq!(app.active_tab().selected_review, Some(v2_id));
+
+        // A selection belonging to another task is reset to the displayed one.
+        app.active_tab_mut().selected_review = Some(other_id);
+        apply(&mut app);
+        assert_eq!(app.active_tab().selected_review, Some(v2_id));
+
+        // An explicit selection on the selected task is preserved.
+        app.active_tab_mut().selected_review = Some(v1_id);
+        apply(&mut app);
+        assert_eq!(app.active_tab().selected_review, Some(v1_id));
     }
 
     #[test]
