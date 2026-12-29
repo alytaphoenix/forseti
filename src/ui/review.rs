@@ -5,7 +5,10 @@ use iced::{
 
 use crate::{
     app::{Forseti, Message},
-    review::{DiffLineKind, DiffSide, ReviewAnchor, ReviewContent, ReviewKind, ReviewStatus},
+    review::{
+        DiffLineKind, DiffSide, ReviewAnchor, ReviewContent, ReviewKind, ReviewStatus, ThreadStatus,
+    },
+    task::MessageAuthor,
     ui::style,
 };
 
@@ -226,24 +229,138 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     }
     artifact_controls = artifact_controls.push(copy_row);
 
-    let mut comments = column![].spacing(style::SPACE_XS);
-    for comment in &selected.comments {
-        comments = comments.push(
-            container(
-                text(format!("{:?}: {}", comment.anchor, comment.body))
-                    .size(style::TEXT_SECONDARY)
-                    .color(style::TEXT_MUTED)
-                    .width(Length::Fill),
-            )
-            .padding(style::SPACE_SM)
-            .width(Length::Fill)
-            .style(style::card_style),
+    let task_agent = tab
+        .runtime_tasks
+        .iter()
+        .find(|task| task.id == selected.task_id)
+        .map(|task| task.agent_id.clone())
+        .unwrap_or_default();
+    let mut threads = column![].spacing(style::SPACE_XS);
+    for thread in &selected.threads {
+        let effective = thread.effective_agent(&task_agent);
+        let label = format!(
+            "{} · {} · {:?} · {} message(s)",
+            thread_status_label(thread.status),
+            effective,
+            thread.anchor,
+            thread.messages.len()
         );
+        let select = button(
+            text(label)
+                .size(style::TEXT_SECONDARY)
+                .color(thread_status_color(thread.status)),
+        )
+        .padding([style::SPACE_XS, style::SPACE_SM])
+        .width(Length::Fill)
+        .style(if tab.selected_thread == Some(thread.id) {
+            style::selected_tab
+        } else {
+            style::ghost_button
+        })
+        .on_press(Message::SelectThread(thread.id));
+        let mut card = row![select]
+            .spacing(style::SPACE_SM)
+            .align_y(iced::Alignment::Center);
+        if pending && thread.status != ThreadStatus::Resolved {
+            card = card.push(
+                button(text("Resolve").size(style::TEXT_OVERLINE))
+                    .padding([style::SPACE_XS, style::SPACE_SM])
+                    .style(style::secondary_button)
+                    .on_press(Message::ResolveThread {
+                        review_id: selected.id,
+                        thread_id: thread.id,
+                    }),
+            );
+        }
+        threads = threads.push(
+            container(card)
+                .padding(style::SPACE_XS)
+                .width(Length::Fill)
+                .style(style::card_style),
+        );
+    }
+    if selected.threads.is_empty() {
+        threads = threads.push(
+            text("No threads yet — select a line and open one below.")
+                .size(style::TEXT_SECONDARY)
+                .color(style::TEXT_DIM),
+        );
+    }
+
+    // Selected thread: message history, reply composer, reassignment.
+    let mut thread_detail = column![].spacing(style::SPACE_XS);
+    if let Some(thread_id) = tab.selected_thread {
+        if let Some(thread) = selected
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+        {
+            for message in &thread.messages {
+                let author = match message.author {
+                    MessageAuthor::User => "You",
+                    MessageAuthor::Agent => "Agent",
+                    MessageAuthor::Reviewer => "Reviewer",
+                };
+                thread_detail = thread_detail.push(
+                    text(format!("{author}: {}", message.body))
+                        .size(style::TEXT_SECONDARY)
+                        .color(style::TEXT_MUTED)
+                        .width(Length::Fill),
+                );
+            }
+            let reply_input =
+                text_input("Reply in thread…", &tab.reply_draft).padding(style::SPACE_SM);
+            let reply_input = if submitting {
+                reply_input
+            } else {
+                reply_input.on_input(Message::ReplyDraft)
+            };
+            let can_reply = pending
+                && thread.status != ThreadStatus::Stale
+                && !tab.reply_draft.trim().is_empty();
+            let reassign_input =
+                text_input("Reassign to agent id…", &tab.reassign_draft).padding(style::SPACE_SM);
+            let reassign_input = if submitting {
+                reassign_input
+            } else {
+                reassign_input.on_input(Message::ReassignDraft)
+            };
+            let can_reassign = pending && !tab.reassign_draft.trim().is_empty();
+            thread_detail = thread_detail
+                .push(
+                    row![
+                        reply_input.width(Length::Fill),
+                        button(text("Reply").size(style::TEXT_BODY))
+                            .padding(style::BUTTON_PADDING)
+                            .style(style::secondary_button)
+                            .on_press_maybe(can_reply.then_some(Message::ReplyToThread {
+                                review_id: selected.id,
+                                thread_id: thread.id,
+                            })),
+                    ]
+                    .spacing(style::SPACE_SM)
+                    .align_y(iced::Alignment::Center),
+                )
+                .push(
+                    row![
+                        reassign_input.width(Length::Fill),
+                        button(text("Reassign").size(style::TEXT_BODY))
+                            .padding(style::BUTTON_PADDING)
+                            .style(style::ghost_button)
+                            .on_press_maybe(can_reassign.then_some(Message::ReassignThread {
+                                review_id: selected.id,
+                                thread_id: thread.id,
+                            })),
+                    ]
+                    .spacing(style::SPACE_SM)
+                    .align_y(iced::Alignment::Center),
+                );
+        }
     }
 
     let can_comment =
         pending && tab.review_anchor.is_some() && !tab.comment_draft.trim().is_empty();
-    let comment_input = text_input("Select a line, then add a comment…", &tab.comment_draft)
+    let comment_input = text_input("Select a line, then open a thread…", &tab.comment_draft)
         .padding(style::SPACE_SM)
         .width(Length::Fill);
     let comment_input = if submitting {
@@ -262,7 +379,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
             .color(style::TEXT_DIM),
         row![
             comment_input,
-            button(text("Comment").size(style::TEXT_BODY))
+            button(text("Open thread").size(style::TEXT_BODY))
                 .padding(style::BUTTON_PADDING)
                 .style(style::secondary_button)
                 .on_press_maybe(can_comment.then_some(Message::AddReviewComment)),
@@ -280,14 +397,26 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     } else {
         decision_note_input.on_input(Message::DecisionNote)
     };
+    let unresolved = selected.unresolved_threads().len();
+    let blocking_caption = if pending && unresolved > 0 {
+        text(format!("{unresolved} unresolved thread(s) block approval"))
+            .size(style::TEXT_OVERLINE)
+            .color(style::WARNING)
+    } else {
+        text("").size(style::TEXT_OVERLINE)
+    };
     let decision = column![
         style::field_label("Decision note (optional)"),
         decision_note_input,
+        blocking_caption,
         row![
             button(text("Approve").size(style::TEXT_BODY))
                 .padding(style::BUTTON_PADDING)
                 .style(style::primary_button)
-                .on_press_maybe(pending.then_some(Message::ReviewDecision(selected.id, true))),
+                .on_press_maybe(
+                    (pending && unresolved == 0)
+                        .then_some(Message::ReviewDecision(selected.id, true)),
+                ),
             button(text("Request changes").size(style::TEXT_BODY))
                 .padding(style::BUTTON_PADDING)
                 .style(style::danger_button)
@@ -297,7 +426,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     ]
     .spacing(style::SPACE_XS);
 
-    column![
+    let mut layout = column![
         header,
         text(match selected.kind {
             ReviewKind::Plan => "Numbered plan",
@@ -307,14 +436,15 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         .color(style::TEXT_DIM),
         artifact_controls,
         scrollable(content).height(Length::Fill),
-        scrollable(comments).height(Length::Fixed(80.0)),
-        composer,
-        decision,
+        scrollable(threads).height(Length::Fixed(96.0)),
     ]
     .spacing(style::SPACE_SM)
     .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    .height(Length::Fill);
+    if tab.selected_thread.is_some() {
+        layout = layout.push(scrollable(thread_detail).height(Length::Fixed(140.0)));
+    }
+    layout.push(composer).push(decision).into()
 }
 
 fn anchor_row(
@@ -364,5 +494,23 @@ fn status_label(status: ReviewStatus) -> &'static str {
         ReviewStatus::Approved => "approved",
         ReviewStatus::ChangesRequested => "changes requested",
         ReviewStatus::Superseded => "superseded",
+    }
+}
+
+fn thread_status_label(status: ThreadStatus) -> &'static str {
+    match status {
+        ThreadStatus::Open => "open",
+        ThreadStatus::Answered => "answered",
+        ThreadStatus::Resolved => "resolved",
+        ThreadStatus::Stale => "stale",
+    }
+}
+
+fn thread_status_color(status: ThreadStatus) -> iced::Color {
+    match status {
+        ThreadStatus::Open => style::WARNING,
+        ThreadStatus::Answered => style::PRIMARY,
+        ThreadStatus::Resolved => style::SUCCESS,
+        ThreadStatus::Stale => style::TEXT_DIM,
     }
 }

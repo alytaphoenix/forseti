@@ -392,6 +392,7 @@ mod tests {
             },
             status: ReviewStatus::Pending,
             overall_note: String::new(),
+            threads: Vec::new(),
             comments: Vec::new(),
         };
         let (plan_key, plan_event) = NotificationEvent::for_review(&run, &review, &task);

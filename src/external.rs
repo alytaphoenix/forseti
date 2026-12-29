@@ -1235,6 +1235,7 @@ pub fn validate_external(workflow: &crate::model::Workflow) -> Result<(), String
             "forseti_fail",
             "forseti_submit_plan",
             "forseti_submit_diff",
+            "forseti_reply_thread",
             "forseti_delegate",
             "forseti_start_tasks",
             "forseti_collect_tasks",

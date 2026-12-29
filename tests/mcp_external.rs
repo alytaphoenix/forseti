@@ -613,6 +613,14 @@ async fn plan_review_freeze_and_feedback_round_trip() {
         .unwrap()
         .parse::<uuid::Uuid>()
         .unwrap();
+    // carried threads must be acknowledged on the new version before approval
+    let review2_record = store
+        .load_review(forseti::review::ReviewId(review2))
+        .unwrap();
+    for thread in &review2_record.threads {
+        forseti::review::resolve_thread(&store, forseti::review::ReviewId(review2), thread.id)
+            .unwrap();
+    }
     forseti::review::resolve(
         &store,
         forseti::model::TaskId(task_id),
@@ -875,4 +883,211 @@ async fn workflow_tool_listing_and_call_returns_end_output() {
         store.load_run(run_id).unwrap().lifecycle,
         forseti::store::RunLifecycle::Completed
     );
+}
+
+#[tokio::test]
+async fn review_thread_reply_and_consultation_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    // researcher works under plan review; consultant is a second external
+    // agent in the same run so it can connect and receive consultations
+    let mut workflow = Workflow::default();
+    workflow.policy = WorkflowPolicy {
+        default_effect: DefaultEffect::Allow,
+        ..WorkflowPolicy::default()
+    };
+    let chat = workflow.add_node(
+        NodeKind::Chat {
+            text: "hello".into(),
+        },
+        Point::default(),
+        None,
+    );
+    let tool_node = workflow.add_node(NodeKind::Tool(tool()), Point { x: 0.0, y: 100.0 }, None);
+    let researcher = workflow.add_node(
+        NodeKind::Agent(AgentDefinition {
+            agent_id: "researcher".into(),
+            mode: AgentMode::External,
+            system_prompt: "work".into(),
+            reviews: ReviewRequirements {
+                plan: forseti::model::ReviewMode::Required,
+                diff: forseti::model::ReviewMode::Off,
+            },
+            ..AgentDefinition::default()
+        }),
+        Point { x: 200.0, y: 0.0 },
+        None,
+    );
+    let consultant = workflow.add_node(
+        NodeKind::Agent(AgentDefinition {
+            agent_id: "consultant".into(),
+            mode: AgentMode::External,
+            system_prompt: "advise".into(),
+            ..AgentDefinition::default()
+        }),
+        Point { x: 300.0, y: 0.0 },
+        None,
+    );
+    let output = workflow.add_node(NodeKind::TextOutput, Point { x: 400.0, y: 0.0 }, None);
+    workflow
+        .connect(chat, PortId::Out, researcher, PortId::In)
+        .unwrap();
+    workflow
+        .connect(tool_node, PortId::Tools, researcher, PortId::Tools)
+        .unwrap();
+    workflow
+        .connect(researcher, PortId::Out, consultant, PortId::In)
+        .unwrap();
+    workflow
+        .connect(consultant, PortId::Out, output, PortId::In)
+        .unwrap();
+    let (store, run_id, _runtime) = start_runtime(workflow, dir.path()).await;
+    let database = store.path().to_string_lossy().to_string();
+    let run = run_id.0.to_string();
+
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_forseti-mcp"));
+    command.args([
+        "--database",
+        &database,
+        "--run-id",
+        &run,
+        "--agent-id",
+        "researcher",
+    ]);
+    let mut researcher = ForsetiClient::spawn(command).await.unwrap();
+    let tasks = researcher.current_tasks().await.unwrap();
+    let task_id = tasks.structured_content.unwrap()["tasks"][0]["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let plan = researcher
+        .submit_plan(task_id, "line one\nline two")
+        .await
+        .unwrap();
+    let review_id = plan.structured_content.unwrap()["review_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+
+    // the human opens a thread anchored to plan line 2
+    let opened = forseti::review::open_thread(
+        &store,
+        forseti::review::ReviewId(review_id),
+        forseti::review::ReviewAnchor::PlanLine { line: 2 },
+        "expand line two",
+    )
+    .unwrap();
+    let thread_id = opened.threads[0].id;
+
+    // the agent sees the thread in its current_tasks review state
+    let seen = researcher.current_tasks().await.unwrap();
+    let body = seen.structured_content.unwrap();
+    let threads = body["tasks"][0]["plan"]["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0]["status"], "open");
+    assert_eq!(threads[0]["anchor_text"], "line two");
+
+    // the agent replies through the new control tool
+    let reply = researcher
+        .call_tool(
+            "forseti_reply_thread",
+            serde_json::json!({
+                "review_id": review_id,
+                "thread_id": thread_id,
+                "body": "expanded in v2"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(reply.is_error, Some(true), "{reply:?}");
+    let after = store
+        .load_review(forseti::review::ReviewId(review_id))
+        .unwrap();
+    assert_eq!(
+        after.threads[0].status,
+        forseti::review::ThreadStatus::Answered
+    );
+
+    // a different agent cannot reply while the thread is addressed to researcher
+    let mut command2 = tokio::process::Command::new(env!("CARGO_BIN_EXE_forseti-mcp"));
+    command2.args([
+        "--database",
+        &database,
+        "--run-id",
+        &run,
+        "--agent-id",
+        "consultant",
+    ]);
+    let mut consultant = ForsetiClient::spawn(command2).await.unwrap();
+    let denied = consultant
+        .call_tool(
+            "forseti_reply_thread",
+            serde_json::json!({
+                "review_id": review_id,
+                "thread_id": thread_id,
+                "body": "not mine"
+            }),
+        )
+        .await;
+    assert!(
+        denied.is_err(),
+        "guard denies agents the thread is not addressed to: {denied:?}"
+    );
+
+    // reassignment hands the thread off with its full history
+    forseti::review::reassign_thread(
+        &store,
+        forseti::review::ReviewId(review_id),
+        thread_id,
+        "consultant",
+    )
+    .unwrap();
+    let consult = consultant.current_tasks().await.unwrap();
+    let consult_body = consult.structured_content.unwrap();
+    let consultations = consult_body["review_threads"].as_array().unwrap();
+    assert_eq!(consultations.len(), 1);
+    assert_eq!(
+        consultations[0]["thread"]["thread_id"].as_str(),
+        Some(thread_id.to_string().as_str())
+    );
+    assert_eq!(
+        consultations[0]["thread"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "handoff carries the full thread history"
+    );
+
+    // the consultant can now reply, and the researcher can no longer
+    let accepted = consultant
+        .call_tool(
+            "forseti_reply_thread",
+            serde_json::json!({
+                "review_id": review_id,
+                "thread_id": thread_id,
+                "body": "consultant reply"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(accepted.is_error, Some(true), "{accepted:?}");
+    let revoked = researcher
+        .call_tool(
+            "forseti_reply_thread",
+            serde_json::json!({
+                "review_id": review_id,
+                "thread_id": thread_id,
+                "body": "too late"
+            }),
+        )
+        .await;
+    assert!(
+        revoked.is_err(),
+        "reassignment revokes the previous agent: {revoked:?}"
+    );
+
+    researcher.close().await.unwrap();
+    consultant.close().await.unwrap();
 }

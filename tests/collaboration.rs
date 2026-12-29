@@ -268,6 +268,11 @@ async fn chat_and_reviews_preserve_versions_and_anchors() {
     }));
     let plan2 = forseti::review::submit_plan(&store, task.id, "line one\nline two fixed").unwrap();
     assert!(forseti::review::resolve(&store, task.id, plan.id, true, "").is_err());
+    // carried threads must be acknowledged on the new version before approval
+    assert!(!plan2.threads.is_empty());
+    for thread in &plan2.threads {
+        forseti::review::resolve_thread(&store, plan2.id, thread.id).unwrap();
+    }
     forseti::review::resolve(&store, task.id, plan2.id, true, "").unwrap();
     std::fs::write(dir.path().join("tracked.txt"), "changed\n").unwrap();
     std::fs::write(dir.path().join("new.txt"), "untracked\n").unwrap();
@@ -318,6 +323,9 @@ async fn chat_and_reviews_preserve_versions_and_anchors() {
                 && review.status == ReviewStatus::Pending
         })
         .unwrap();
+    for thread in &diff2.threads {
+        forseti::review::resolve_thread(&store, diff2.id, thread.id).unwrap();
+    }
     runtime
         .resolve_review(run_id, task.id, diff2.id, true, "approved")
         .await
@@ -327,9 +335,13 @@ async fn chat_and_reviews_preserve_versions_and_anchors() {
     let old = store.load_review(plan.id).unwrap();
     assert_eq!(old.status, ReviewStatus::ChangesRequested);
     assert!(
-        old.comments
-            .iter()
-            .any(|comment| comment.body == "explain line two")
+        old.threads.iter().any(|thread| {
+            thread
+                .messages
+                .iter()
+                .any(|message| message.body == "explain line two")
+        }),
+        "legacy comments migrate into threads on load"
     );
     assert!(
         store

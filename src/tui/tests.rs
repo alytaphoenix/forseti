@@ -1548,6 +1548,7 @@ fn activity_gates_approvals_attention_reviews_and_sessions_labels() {
         },
         status: ReviewStatus::Pending,
         overall_note: String::new(),
+        threads: Vec::new(),
         comments: Vec::new(),
     };
     app.active_tab_mut().runtime_reviews = vec![review];

@@ -460,11 +460,19 @@ fn review_rows(app: &Forseti, rows: &mut Vec<RowSpec>) {
         rows.push(RowSpec::note(notice.clone()));
     }
 
-    rows.push(RowSpec::heading("Comments"));
-    for comment in &selected.comments {
+    rows.push(RowSpec::heading("Threads"));
+    if selected.threads.is_empty() {
+        rows.push(RowSpec::muted("No threads yet."));
+    }
+    for thread in &selected.threads {
+        let last = thread
+            .messages
+            .last()
+            .map(|message| message.body.as_str())
+            .unwrap_or("");
         rows.push(RowSpec::note(format!(
-            "{:?}: {}",
-            comment.anchor, comment.body
+            "[{:?}] {:?}: {}",
+            thread.status, thread.anchor, last
         )));
     }
 
@@ -524,6 +532,9 @@ fn review_rows(app: &Forseti, rows: &mut Vec<RowSpec>) {
         let status = match submission {
             crate::app::ReviewSubmission::Decision(_) => "Submitting review decision…".to_owned(),
             crate::app::ReviewSubmission::Comment { .. } => "Submitting review comment…".to_owned(),
+            crate::app::ReviewSubmission::Reply { .. } => "Submitting thread reply…".to_owned(),
+            crate::app::ReviewSubmission::Resolve { .. } => "Resolving thread…".to_owned(),
+            crate::app::ReviewSubmission::Reassign { .. } => "Reassigning thread…".to_owned(),
         };
         rows.push(RowSpec::note(status));
     }

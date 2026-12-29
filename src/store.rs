@@ -478,6 +478,10 @@ impl Store {
             .list_records::<crate::review::ReviewRecord>(REVIEWS)?
             .into_iter()
             .filter(|review| task_ids.contains(&review.task_id))
+            .map(|mut review| {
+                review.migrate_legacy_comments();
+                review
+            })
             .collect();
         let mut audit_all: Vec<AuditEvent> = self
             .list_records::<AuditEvent>(AUDIT)?
@@ -1003,7 +1007,9 @@ impl Store {
         &self,
         id: crate::review::ReviewId,
     ) -> Result<crate::review::ReviewRecord, StoreError> {
-        self.get(REVIEWS, &id.0.to_string())
+        let mut review: crate::review::ReviewRecord = self.get(REVIEWS, &id.0.to_string())?;
+        review.migrate_legacy_comments();
+        Ok(review)
     }
 
     pub fn update_review(
@@ -1023,6 +1029,30 @@ impl Store {
             .list_records::<crate::review::ReviewRecord>(REVIEWS)?
             .into_iter()
             .filter(|review| review.task_id == task_id)
+            .map(|mut review| {
+                review.migrate_legacy_comments();
+                review
+            })
+            .collect())
+    }
+
+    pub fn list_run_reviews(
+        &self,
+        run_id: crate::model::RunId,
+    ) -> Result<Vec<crate::review::ReviewRecord>, StoreError> {
+        let task_ids: std::collections::BTreeSet<TaskId> = self
+            .list_tasks(run_id)?
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+        Ok(self
+            .list_records::<crate::review::ReviewRecord>(REVIEWS)?
+            .into_iter()
+            .filter(|review| task_ids.contains(&review.task_id))
+            .map(|mut review| {
+                review.migrate_legacy_comments();
+                review
+            })
             .collect())
     }
 

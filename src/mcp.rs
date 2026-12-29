@@ -20,18 +20,19 @@ use crate::{
     model::{
         AgentTool, GroupFlow, GroupId, ReviewMode, ReviewRequirements, RunId, StartPolicy, TaskId,
     },
-    review::ReviewRecord,
+    review::{ReviewId, ReviewRecord, ReviewThread},
     store::{RunLifecycle, Store},
-    task::{TaskRecord, TaskStage},
+    task::{MessageAuthor, TaskRecord, TaskStage},
 };
 
-pub const CONTROL_TOOLS: [&str; 9] = [
+pub const CONTROL_TOOLS: [&str; 10] = [
     "forseti_orchestrator_workers",
     "forseti_current_tasks",
     "forseti_complete",
     "forseti_fail",
     "forseti_submit_plan",
     "forseti_submit_diff",
+    "forseti_reply_thread",
     "forseti_delegate",
     "forseti_start_tasks",
     "forseti_collect_tasks",
@@ -154,6 +155,21 @@ impl BrokerMcp {
                     .map(|review| review_json(&review))
                     .map_err(|error| error.to_string())
             }
+            "forseti_reply_thread" => {
+                let review_id = required_review(&value, "review_id")?;
+                let thread_id = required_thread(&value, "thread_id")?;
+                let body = required_string(&value, "body")?;
+                self.owned_thread(review_id, thread_id)?;
+                crate::review::reply_thread(
+                    &self.store,
+                    review_id,
+                    thread_id,
+                    MessageAuthor::Agent,
+                    body,
+                )
+                .map(|review| review_json(&review))
+                .map_err(|error| error.to_string())
+            }
             "forseti_delegate" => {
                 let parent = required_task(&value, "parent_task_id")?;
                 self.owned_task(parent)?;
@@ -268,7 +284,34 @@ impl BrokerMcp {
                 }
             }
         }
-        let structured = json!({ "tasks": visible });
+        // Threads addressed to this agent on other agents' reviews arrive as
+        // consultations; reassignment hands off anchor context and history.
+        let mut consultations = Vec::new();
+        for review in self
+            .store
+            .list_run_reviews(self.config.run_id)
+            .map_err(|error| error.to_string())?
+        {
+            let Ok(task) = self.store.load_task(review.task_id) else {
+                continue;
+            };
+            if task.agent_id == self.config.agent_id {
+                continue;
+            }
+            for thread in &review.threads {
+                if thread.effective_agent(&task.agent_id) == self.config.agent_id {
+                    consultations.push(json!({
+                        "review_id": review.id,
+                        "task_id": review.task_id,
+                        "kind": review.kind,
+                        "version": review.version,
+                        "status": review.status,
+                        "thread": thread_json(thread),
+                    }));
+                }
+            }
+        }
+        let structured = json!({ "tasks": visible, "review_threads": consultations });
         let mut result = CallToolResult::structured(structured);
         result.content.extend(images);
         Ok(result)
@@ -317,6 +360,29 @@ impl BrokerMcp {
             return Err("task is not owned by this run and agent".into());
         }
         Ok(task)
+    }
+
+    fn owned_thread(&self, review_id: ReviewId, thread_id: uuid::Uuid) -> Result<(), String> {
+        let review = self
+            .store
+            .load_review(review_id)
+            .map_err(|error| error.to_string())?;
+        let task = self
+            .store
+            .load_task(review.task_id)
+            .map_err(|error| error.to_string())?;
+        if task.run_id != self.config.run_id {
+            return Err("review is not part of this run".into());
+        }
+        let thread = review
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .ok_or_else(|| "thread does not exist".to_string())?;
+        if thread.effective_agent(&task.agent_id) != self.config.agent_id {
+            return Err("thread is addressed to another agent".into());
+        }
+        Ok(())
     }
 
     fn tool_list(&self) -> Result<Vec<Tool>, McpError> {
@@ -467,6 +533,11 @@ fn control_tools() -> Vec<Tool> {
             json!({"type":"object","properties":{"task_id":{"type":"string","format":"uuid"}},"required":["task_id"],"additionalProperties":false}),
         ),
         (
+            "forseti_reply_thread",
+            "Reply to a review thread addressed to this agent.",
+            json!({"type":"object","properties":{"review_id":{"type":"string","format":"uuid"},"thread_id":{"type":"string","format":"uuid"},"body":{"type":"string"}},"required":["review_id","thread_id","body"],"additionalProperties":false}),
+        ),
+        (
             "forseti_delegate",
             "Create a child group of external agents.",
             json!({"type":"object","properties":{"parent_task_id":{"type":"string","format":"uuid"},"title":{"type":"string"},"instructions":{"type":"string"},"agent_ids":{"type":"array","items":{"type":"string"}},"flow":{"type":"string","enum":["sequential","parallel"]},"start":{},"reviews":{}},"required":["parent_task_id","title","instructions","agent_ids","flow"],"additionalProperties":false}),
@@ -531,7 +602,19 @@ fn review_json(review: &ReviewRecord) -> Json {
         "version": review.version,
         "status": review.status,
         "comments": review.comments,
+        "threads": review.threads.iter().map(thread_json).collect::<Vec<_>>(),
         "overall_note": review.overall_note,
+    })
+}
+
+fn thread_json(thread: &ReviewThread) -> Json {
+    json!({
+        "thread_id": thread.id,
+        "anchor": thread.anchor,
+        "anchor_text": thread.anchor_text,
+        "agent_id": thread.agent_id,
+        "status": thread.status,
+        "messages": thread.messages,
     })
 }
 
@@ -557,6 +640,26 @@ fn required_group(value: &Json, key: &str) -> Result<GroupId, String> {
                 .map(GroupId)
                 .map_err(|error| error.to_string())
         })
+}
+
+fn required_review(value: &Json, key: &str) -> Result<ReviewId, String> {
+    value
+        .get(key)
+        .and_then(Json::as_str)
+        .ok_or_else(|| format!("{key} is required"))
+        .and_then(|value| {
+            uuid::Uuid::parse_str(value)
+                .map(ReviewId)
+                .map_err(|error| error.to_string())
+        })
+}
+
+fn required_thread(value: &Json, key: &str) -> Result<uuid::Uuid, String> {
+    value
+        .get(key)
+        .and_then(Json::as_str)
+        .ok_or_else(|| format!("{key} is required"))
+        .and_then(|value| uuid::Uuid::parse_str(value).map_err(|error| error.to_string()))
 }
 
 fn required_string<'a>(value: &'a Json, key: &str) -> Result<&'a str, String> {

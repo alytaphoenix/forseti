@@ -157,7 +157,24 @@ pub enum PolicyRuleField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewSubmission {
     Decision(ReviewId),
-    Comment { review_id: ReviewId, body: String },
+    Comment {
+        review_id: ReviewId,
+        body: String,
+    },
+    Reply {
+        review_id: ReviewId,
+        thread_id: uuid::Uuid,
+        body: String,
+    },
+    Resolve {
+        review_id: ReviewId,
+        thread_id: uuid::Uuid,
+    },
+    Reassign {
+        review_id: ReviewId,
+        thread_id: uuid::Uuid,
+        agent_id: String,
+    },
 }
 
 fn split_selectors(value: &str) -> Vec<String> {
@@ -579,6 +596,21 @@ pub enum Message {
     SelectReview(ReviewId),
     SetReviewAnchor(ReviewAnchor),
     AddReviewComment,
+    ReplyDraft(String),
+    ReassignDraft(String),
+    SelectThread(uuid::Uuid),
+    ReplyToThread {
+        review_id: ReviewId,
+        thread_id: uuid::Uuid,
+    },
+    ResolveThread {
+        review_id: ReviewId,
+        thread_id: uuid::Uuid,
+    },
+    ReassignThread {
+        review_id: ReviewId,
+        thread_id: uuid::Uuid,
+    },
     ReviewDecision(ReviewId, bool),
     ReviewFinished(TabId, ReviewSubmission, Result<(), String>),
     ApproveCall(uuid::Uuid),
@@ -774,6 +806,9 @@ pub struct WorkflowTab {
     pub approval_in_flight: Option<uuid::Uuid>,
     pub selected_review: Option<ReviewId>,
     pub review_anchor: Option<ReviewAnchor>,
+    pub reply_draft: String,
+    pub reassign_draft: String,
+    pub selected_thread: Option<uuid::Uuid>,
     pub delegate_title: String,
     pub delegate_instructions: String,
     pub delegate_agents: String,
@@ -890,6 +925,9 @@ impl WorkflowTab {
             approval_in_flight: None,
             selected_review: None,
             review_anchor: None,
+            reply_draft: String::new(),
+            reassign_draft: String::new(),
+            selected_thread: None,
             delegate_title: String::new(),
             delegate_instructions: String::new(),
             delegate_agents: String::new(),
@@ -2212,6 +2250,40 @@ impl Forseti {
                 Message::ChatSent(tab_id, sent_body, result)
             },
             |message| message,
+        )
+    }
+
+    /// Shared guard + dispatch for thread operations (reply, resolve,
+    /// reassign) on a pending, owned review.
+    fn review_thread_submission(
+        &mut self,
+        review_id: ReviewId,
+        thread_id: uuid::Uuid,
+        submission: ReviewSubmission,
+        op: impl FnOnce(&Store, ReviewId, uuid::Uuid) -> Result<(), String> + Send + 'static,
+    ) -> Task<Message> {
+        if self.active_tab().review_submission.is_some() || !self.selected_is_owned() {
+            return Task::none();
+        }
+        let pending = self.active_tab().runtime_reviews.iter().any(|review| {
+            review.id == review_id && review.status == crate::review::ReviewStatus::Pending
+        });
+        if !pending {
+            return Task::none();
+        }
+        let Some(store) = self.store.clone() else {
+            return Task::none();
+        };
+        let tab_id = self.active_tab;
+        self.active_tab_mut().review_submission = Some(submission.clone());
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || op(&store, review_id, thread_id))
+                    .await
+                    .map_err(|error| format!("thread task failed: {error}"))
+                    .and_then(|result| result)
+            },
+            move |result| Message::ReviewFinished(tab_id, submission, result),
         )
     }
 
@@ -6651,6 +6723,7 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
         Message::SelectReview(review_id) => {
             app.active_tab_mut().selected_review = Some(review_id);
             app.active_tab_mut().review_anchor = None;
+            app.active_tab_mut().selected_thread = None;
             app.active_tab_mut().action_notice = None;
             Task::none()
         }
@@ -6699,6 +6772,86 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                 move |result| Message::ReviewFinished(tab_id, submission, result),
             )
         }
+        Message::ReplyDraft(value) => {
+            app.active_tab_mut().reply_draft = value;
+            Task::none()
+        }
+        Message::ReassignDraft(value) => {
+            app.active_tab_mut().reassign_draft = value;
+            Task::none()
+        }
+        Message::SelectThread(thread_id) => {
+            app.active_tab_mut().selected_thread = Some(thread_id);
+            Task::none()
+        }
+        Message::ReplyToThread {
+            review_id,
+            thread_id,
+        } => {
+            let body = app.active_tab().reply_draft.clone();
+            if body.trim().is_empty() {
+                return Task::none();
+            }
+            let submission = ReviewSubmission::Reply {
+                review_id,
+                thread_id,
+                body: body.clone(),
+            };
+            app.review_thread_submission(
+                review_id,
+                thread_id,
+                submission,
+                move |store, rid, tid| {
+                    crate::review::reply_thread(
+                        store,
+                        rid,
+                        tid,
+                        crate::task::MessageAuthor::User,
+                        &body,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+                },
+            )
+        }
+        Message::ResolveThread {
+            review_id,
+            thread_id,
+        } => {
+            let submission = ReviewSubmission::Resolve {
+                review_id,
+                thread_id,
+            };
+            app.review_thread_submission(review_id, thread_id, submission, |store, rid, tid| {
+                crate::review::resolve_thread(store, rid, tid)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+        }
+        Message::ReassignThread {
+            review_id,
+            thread_id,
+        } => {
+            let agent_id = app.active_tab().reassign_draft.clone();
+            if agent_id.trim().is_empty() {
+                return Task::none();
+            }
+            let submission = ReviewSubmission::Reassign {
+                review_id,
+                thread_id,
+                agent_id: agent_id.clone(),
+            };
+            app.review_thread_submission(
+                review_id,
+                thread_id,
+                submission,
+                move |store, rid, tid| {
+                    crate::review::reassign_thread(store, rid, tid, &agent_id)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                },
+            )
+        }
         Message::ReviewDecision(review_id, approved) => app.review_decision(review_id, approved),
         Message::ReviewFinished(tab_id, submission, result) => {
             if let Some(tab) = app.tabs.get_mut(&tab_id) {
@@ -6714,6 +6867,15 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                             tab.comment_draft = body.clone()
                         }
                         (ReviewSubmission::Decision(_), Err(_)) => {}
+                        (ReviewSubmission::Reply { .. }, Ok(())) => tab.reply_draft.clear(),
+                        (ReviewSubmission::Reply { body, .. }, Err(_)) => {
+                            tab.reply_draft = body.clone()
+                        }
+                        (ReviewSubmission::Resolve { .. }, _) => {}
+                        (ReviewSubmission::Reassign { .. }, Ok(())) => tab.reassign_draft.clear(),
+                        (ReviewSubmission::Reassign { agent_id, .. }, Err(_)) => {
+                            tab.reassign_draft = agent_id.clone()
+                        }
                     }
                 }
                 if let Err(error) = result {
@@ -10642,6 +10804,7 @@ mod tests {
                 content: crate::review::ReviewContent::Plan { text: "p".into() },
                 status,
                 overall_note: String::new(),
+                threads: Vec::new(),
                 comments: Vec::new(),
             }
         };
@@ -11063,6 +11226,7 @@ mod tests {
             },
             status: crate::review::ReviewStatus::Pending,
             overall_note: String::new(),
+            threads: Vec::new(),
             comments: Vec::new(),
         }];
         (app, review_id, dir)
@@ -11189,6 +11353,149 @@ mod tests {
     }
 
     #[test]
+    fn review_thread_messages_guard_and_restore_drafts() {
+        let (mut app, review_id, _dir) = owned_pending_review_app();
+        let thread_id = uuid::Uuid::new_v4();
+        app.active_tab_mut().runtime_reviews[0]
+            .threads
+            .push(crate::review::ReviewThread {
+                id: thread_id,
+                anchor: ReviewAnchor::PlanLine { line: 1 },
+                anchor_text: "plan".into(),
+                agent_id: "agent-1".into(),
+                status: crate::review::ThreadStatus::Open,
+                messages: Vec::new(),
+                created_at_ms: 0,
+            });
+        let tab_id = app.active_tab;
+
+        // replies require a non-empty draft
+        let _ = update(
+            &mut app,
+            Message::ReplyToThread {
+                review_id,
+                thread_id,
+            },
+        );
+        assert_eq!(app.active_tab().review_submission, None);
+
+        app.active_tab_mut().reply_draft = "follow up".into();
+        let _ = update(
+            &mut app,
+            Message::ReplyToThread {
+                review_id,
+                thread_id,
+            },
+        );
+        assert_eq!(
+            app.active_tab().review_submission,
+            Some(ReviewSubmission::Reply {
+                review_id,
+                thread_id,
+                body: "follow up".into()
+            })
+        );
+
+        // duplicate submissions are ignored while one is in flight
+        let _ = update(
+            &mut app,
+            Message::ResolveThread {
+                review_id,
+                thread_id,
+            },
+        );
+        assert!(matches!(
+            app.active_tab().review_submission,
+            Some(ReviewSubmission::Reply { .. })
+        ));
+
+        // failure restores the draft and records the error
+        let _ = update(
+            &mut app,
+            Message::ReviewFinished(
+                tab_id,
+                ReviewSubmission::Reply {
+                    review_id,
+                    thread_id,
+                    body: "follow up".into(),
+                },
+                Err("reply failed".into()),
+            ),
+        );
+        assert_eq!(app.active_tab().review_submission, None);
+        assert_eq!(app.active_tab().reply_draft, "follow up");
+        assert!(app.active_tab().errors.iter().any(|e| e == "reply failed"));
+
+        // success clears the draft
+        let _ = update(
+            &mut app,
+            Message::ReplyToThread {
+                review_id,
+                thread_id,
+            },
+        );
+        let _ = update(
+            &mut app,
+            Message::ReviewFinished(
+                tab_id,
+                ReviewSubmission::Reply {
+                    review_id,
+                    thread_id,
+                    body: "follow up".into(),
+                },
+                Ok(()),
+            ),
+        );
+        assert!(app.active_tab().reply_draft.is_empty());
+
+        // reassign flows through the same guard and clears its draft on success
+        app.active_tab_mut().reassign_draft = "agent-2".into();
+        let _ = update(
+            &mut app,
+            Message::ReassignThread {
+                review_id,
+                thread_id,
+            },
+        );
+        assert_eq!(
+            app.active_tab().review_submission,
+            Some(ReviewSubmission::Reassign {
+                review_id,
+                thread_id,
+                agent_id: "agent-2".into()
+            })
+        );
+        let _ = update(
+            &mut app,
+            Message::ReviewFinished(
+                tab_id,
+                ReviewSubmission::Reassign {
+                    review_id,
+                    thread_id,
+                    agent_id: "agent-2".into(),
+                },
+                Ok(()),
+            ),
+        );
+        assert!(app.active_tab().reassign_draft.is_empty());
+
+        let _ = update(
+            &mut app,
+            Message::ResolveThread {
+                review_id,
+                thread_id,
+            },
+        );
+        assert_eq!(
+            app.active_tab().review_submission,
+            Some(ReviewSubmission::Resolve {
+                review_id,
+                thread_id
+            })
+        );
+    }
+
+    #[test]
     fn durable_human_gate_ignores_repeats_and_retains_answers_until_success() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("gate.redb")).unwrap();
@@ -11278,6 +11585,7 @@ mod tests {
             content,
             status: crate::review::ReviewStatus::Pending,
             overall_note: String::new(),
+            threads: Vec::new(),
             comments: Vec::new(),
         }
     }

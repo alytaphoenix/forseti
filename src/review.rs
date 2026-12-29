@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub const MAX_REVIEW_BYTES: usize = 4 * 1024 * 1024;
+pub const REVIEW_FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ReviewId(pub uuid::Uuid);
@@ -32,7 +33,7 @@ pub enum ReviewStatus {
     Superseded,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffSide {
     Old,
@@ -61,6 +62,51 @@ pub struct ReviewComment {
     pub anchor: ReviewAnchor,
     pub body: String,
     pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Open,
+    Answered,
+    Resolved,
+    Stale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadMessage {
+    pub author: MessageAuthor,
+    pub body: String,
+    pub timestamp_ms: u64,
+}
+
+/// A region-anchored conversation with a connected agent, living in gate
+/// state on the review record — never inside the artifact itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewThread {
+    pub id: uuid::Uuid,
+    pub anchor: ReviewAnchor,
+    /// Anchored line text at creation; used to re-anchor across versions.
+    pub anchor_text: String,
+    /// The agent this thread conversations with; empty means the task's agent.
+    pub agent_id: String,
+    pub status: ThreadStatus,
+    pub messages: Vec<ThreadMessage>,
+    pub created_at_ms: u64,
+}
+
+impl ReviewThread {
+    pub fn effective_agent<'a>(&'a self, task_agent: &'a str) -> &'a str {
+        if self.agent_id.is_empty() {
+            task_agent
+        } else {
+            &self.agent_id
+        }
+    }
+
+    pub fn is_unresolved(&self) -> bool {
+        self.status != ThreadStatus::Resolved
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +165,12 @@ pub struct ReviewRecord {
     pub content: ReviewContent,
     pub status: ReviewStatus,
     pub overall_note: String,
+    /// Legacy v1 flat comments, retained so old records still decode; folded
+    /// into `threads` by `migrate_legacy_comments` on load.
+    #[serde(default)]
     pub comments: Vec<ReviewComment>,
+    #[serde(default)]
+    pub threads: Vec<ReviewThread>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +187,146 @@ impl ReviewRecord {
             ReviewContent::Diff(snapshot) => &snapshot.raw,
         }
     }
+
+    /// Fold legacy v1 flat comments into threads. Idempotent; called on load.
+    pub fn migrate_legacy_comments(&mut self) {
+        let legacy = std::mem::take(&mut self.comments);
+        if !legacy.is_empty() {
+            let status = if self.status == ReviewStatus::Pending {
+                ThreadStatus::Open
+            } else {
+                ThreadStatus::Resolved
+            };
+            for comment in legacy {
+                let anchor_text = anchor_text(&self.content, &comment.anchor);
+                self.threads.push(ReviewThread {
+                    id: comment.id,
+                    anchor: comment.anchor,
+                    anchor_text,
+                    agent_id: String::new(),
+                    status,
+                    messages: vec![ThreadMessage {
+                        author: MessageAuthor::User,
+                        body: comment.body,
+                        timestamp_ms: comment.created_at_ms,
+                    }],
+                    created_at_ms: comment.created_at_ms,
+                });
+            }
+        }
+        self.format_version = REVIEW_FORMAT_VERSION;
+    }
+
+    pub fn unresolved_threads(&self) -> Vec<&ReviewThread> {
+        self.threads
+            .iter()
+            .filter(|thread| thread.is_unresolved())
+            .collect()
+    }
+}
+
+/// The text a anchor points at, captured when a thread is opened so the
+/// thread can be re-anchored when a new review version supersedes this one.
+pub fn anchor_text(content: &ReviewContent, anchor: &ReviewAnchor) -> String {
+    match (content, anchor) {
+        (ReviewContent::Plan { text }, ReviewAnchor::PlanLine { line }) => text
+            .lines()
+            .nth(line.saturating_sub(1) as usize)
+            .unwrap_or_default()
+            .to_owned(),
+        (ReviewContent::Diff(_), ReviewAnchor::DiffFile { path }) => path.display().to_string(),
+        (ReviewContent::Diff(snapshot), ReviewAnchor::DiffLine { path, side, line }) => snapshot
+            .files
+            .iter()
+            .find(|file| &file.path == path)
+            .and_then(|file| {
+                file.hunks
+                    .iter()
+                    .flat_map(|hunk| hunk.lines.iter())
+                    .find(|candidate| match side {
+                        DiffSide::Old => candidate.old_line == Some(*line),
+                        DiffSide::New => candidate.new_line == Some(*line),
+                    })
+            })
+            .map(|candidate| candidate.text.clone())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Best-effort re-anchoring of a thread onto new artifact content, matching
+/// by the captured anchor text and preferring the nearest line number.
+/// Returns `None` when the anchored content no longer exists.
+fn reanchor(content: &ReviewContent, thread: &ReviewThread) -> Option<ReviewAnchor> {
+    match (content, &thread.anchor) {
+        (ReviewContent::Plan { text }, ReviewAnchor::PlanLine { line }) => {
+            let old = line.saturating_sub(1) as usize;
+            text.lines()
+                .enumerate()
+                .filter(|(_, candidate)| *candidate == thread.anchor_text)
+                .min_by_key(|(index, _)| index.abs_diff(old))
+                .map(|(index, _)| ReviewAnchor::PlanLine {
+                    line: index as u32 + 1,
+                })
+        }
+        (ReviewContent::Diff(snapshot), ReviewAnchor::DiffFile { path }) => snapshot
+            .files
+            .iter()
+            .any(|file| &file.path == path)
+            .then(|| thread.anchor.clone()),
+        (ReviewContent::Diff(snapshot), ReviewAnchor::DiffLine { path, side, line }) => {
+            let file = snapshot.files.iter().find(|file| &file.path == path)?;
+            file.hunks
+                .iter()
+                .flat_map(|hunk| hunk.lines.iter())
+                .filter(|candidate| {
+                    candidate.text == thread.anchor_text
+                        && match side {
+                            DiffSide::Old => candidate.old_line.is_some(),
+                            DiffSide::New => candidate.new_line.is_some(),
+                        }
+                })
+                .min_by_key(|candidate| {
+                    let number = match side {
+                        DiffSide::Old => candidate.old_line,
+                        DiffSide::New => candidate.new_line,
+                    };
+                    number
+                        .map(|number| number.abs_diff(*line))
+                        .unwrap_or(u32::MAX)
+                })
+                .and_then(|candidate| match side {
+                    DiffSide::Old => candidate.old_line,
+                    DiffSide::New => candidate.new_line,
+                })
+                .map(|number| ReviewAnchor::DiffLine {
+                    path: path.clone(),
+                    side: *side,
+                    line: number,
+                })
+        }
+        _ => None,
+    }
+}
+
+/// Carry threads from a superseded review version onto the new content,
+/// re-anchoring by text; threads whose anchor disappeared arrive `Stale`.
+fn carry_threads(previous: Option<&ReviewRecord>, content: &ReviewContent) -> Vec<ReviewThread> {
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+    previous
+        .threads
+        .iter()
+        .map(|thread| {
+            let mut carried = thread.clone();
+            match reanchor(content, thread) {
+                Some(anchor) => carried.anchor = anchor,
+                None => carried.status = ThreadStatus::Stale,
+            }
+            carried
+        })
+        .collect()
 }
 
 pub fn submit_plan(store: &Store, task_id: TaskId, plan: &str) -> Result<ReviewRecord, StoreError> {
@@ -148,18 +339,24 @@ pub fn submit_plan(store: &Store, task_id: TaskId, plan: &str) -> Result<ReviewR
     let task = store.load_task(task_id)?;
     ensure_open(&task)?;
     let version = next_version(store, task_id, ReviewKind::Plan)?;
+    let previous = task
+        .current_plan
+        .map(|id| store.load_review(id))
+        .transpose()?;
     supersede(store, task_id, ReviewKind::Plan)?;
     let required = task.reviews.plan == ReviewMode::Required;
+    let content = ReviewContent::Plan {
+        text: plan.to_owned(),
+    };
+    let threads = carry_threads(previous.as_ref(), &content);
     let mut review = ReviewRecord {
-        format_version: 1,
+        format_version: REVIEW_FORMAT_VERSION,
         revision: 1,
         id: ReviewId(uuid::Uuid::new_v4()),
         task_id,
         kind: ReviewKind::Plan,
         version,
-        content: ReviewContent::Plan {
-            text: plan.to_owned(),
-        },
+        content,
         status: if required {
             ReviewStatus::Pending
         } else {
@@ -167,6 +364,7 @@ pub fn submit_plan(store: &Store, task_id: TaskId, plan: &str) -> Result<ReviewR
         },
         overall_note: String::new(),
         comments: Vec::new(),
+        threads,
     };
     store.insert_review(&review)?;
     let updated = store.update_task(task_id, task.revision, |task| {
@@ -205,16 +403,22 @@ pub fn submit_diff(
     ensure_open(&task_record)?;
     let snapshot = capture_diff(&record.working_dir)?;
     let version = next_version(store, task, ReviewKind::Diff)?;
+    let previous = task_record
+        .current_diff
+        .map(|id| store.load_review(id))
+        .transpose()?;
     supersede(store, task, ReviewKind::Diff)?;
     let required = task_record.reviews.diff == ReviewMode::Required;
+    let content = ReviewContent::Diff(snapshot);
+    let threads = carry_threads(previous.as_ref(), &content);
     let review = ReviewRecord {
-        format_version: 1,
+        format_version: REVIEW_FORMAT_VERSION,
         revision: 1,
         id: ReviewId(uuid::Uuid::new_v4()),
         task_id: task,
         kind: ReviewKind::Diff,
         version,
-        content: ReviewContent::Diff(snapshot),
+        content,
         status: if required {
             ReviewStatus::Pending
         } else {
@@ -222,6 +426,7 @@ pub fn submit_diff(
         },
         overall_note: String::new(),
         comments: Vec::new(),
+        threads,
     };
     store.insert_review(&review)?;
     store.update_task(task, task_record.revision, |task| {
@@ -250,7 +455,27 @@ pub fn submit_diff(
     Ok(review)
 }
 
-pub fn add_comment(
+/// Push a user message onto the task so the agent sees it on its next
+/// `forseti_current_tasks` poll — the existing task-chat delivery pipe.
+fn notify_task(
+    store: &Store,
+    task: &TaskRecord,
+    review_id: ReviewId,
+    body: &str,
+) -> Result<(), StoreError> {
+    store.update_task(task.id, task.revision, |task| {
+        task.messages.push(TaskMessage {
+            author: MessageAuthor::User,
+            body: body.to_owned(),
+            timestamp_ms: now_ms(),
+            review_id: Some(review_id),
+        });
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub fn open_thread(
     store: &Store,
     review_id: ReviewId,
     anchor: ReviewAnchor,
@@ -264,25 +489,175 @@ pub fn add_comment(
         return Err(StoreError::Invalid("review is not pending".into()));
     }
     validate_anchor(&review, &anchor)?;
+    let task = store.load_task(review.task_id)?;
+    let text = anchor_text(&review.content, &anchor);
+    let body = body.trim().to_owned();
     let updated = store.update_review(review_id, review.revision, |review| {
-        review.comments.push(ReviewComment {
+        review.threads.push(ReviewThread {
             id: uuid::Uuid::new_v4(),
             anchor,
-            body: body.trim().to_owned(),
+            anchor_text: text,
+            agent_id: task.agent_id.clone(),
+            status: ThreadStatus::Open,
+            messages: vec![ThreadMessage {
+                author: MessageAuthor::User,
+                body: body.clone(),
+                timestamp_ms: now_ms(),
+            }],
             created_at_ms: now_ms(),
         });
+        Ok(())
+    })?;
+    notify_task(store, &task, review_id, &body)?;
+    store.record_event(
+        task.run_id,
+        Some(task.id),
+        Some(task.agent_id.clone()),
+        None,
+        "review_thread_opened",
+        body.chars().take(120).collect(),
+    )?;
+    Ok(updated)
+}
+
+pub fn reply_thread(
+    store: &Store,
+    review_id: ReviewId,
+    thread_id: uuid::Uuid,
+    author: MessageAuthor,
+    body: &str,
+) -> Result<ReviewRecord, StoreError> {
+    if body.trim().is_empty() {
+        return Err(StoreError::Invalid("reply must not be empty".into()));
+    }
+    let review = store.load_review(review_id)?;
+    if review.status != ReviewStatus::Pending {
+        return Err(StoreError::Invalid("review is not pending".into()));
+    }
+    let Some(thread) = review.threads.iter().find(|thread| thread.id == thread_id) else {
+        return Err(StoreError::Invalid("thread does not exist".into()));
+    };
+    if thread.status == ThreadStatus::Stale {
+        return Err(StoreError::Invalid(
+            "thread is stale; re-anchor or resolve it before replying".into(),
+        ));
+    }
+    let body = body.trim().to_owned();
+    let is_user = author == MessageAuthor::User;
+    let status = match author {
+        MessageAuthor::Agent => ThreadStatus::Answered,
+        _ => ThreadStatus::Open,
+    };
+    let updated = store.update_review(review_id, review.revision, |review| {
+        let thread = review
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == thread_id)
+            .expect("thread existence checked");
+        thread.messages.push(ThreadMessage {
+            author,
+            body: body.clone(),
+            timestamp_ms: now_ms(),
+        });
+        thread.status = status;
+        Ok(())
+    })?;
+    if is_user {
+        let task = store.load_task(updated.task_id)?;
+        notify_task(store, &task, review_id, &body)?;
+    }
+    let task = store.load_task(updated.task_id)?;
+    store.record_event(
+        task.run_id,
+        Some(task.id),
+        Some(task.agent_id.clone()),
+        None,
+        "review_thread_reply",
+        body.chars().take(120).collect(),
+    )?;
+    Ok(updated)
+}
+
+pub fn resolve_thread(
+    store: &Store,
+    review_id: ReviewId,
+    thread_id: uuid::Uuid,
+) -> Result<ReviewRecord, StoreError> {
+    let review = store.load_review(review_id)?;
+    if review.status != ReviewStatus::Pending {
+        return Err(StoreError::Invalid("review is not pending".into()));
+    }
+    if !review.threads.iter().any(|thread| thread.id == thread_id) {
+        return Err(StoreError::Invalid("thread does not exist".into()));
+    }
+    let updated = store.update_review(review_id, review.revision, |review| {
+        let thread = review
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == thread_id)
+            .expect("thread existence checked");
+        thread.status = ThreadStatus::Resolved;
         Ok(())
     })?;
     let task = store.load_task(updated.task_id)?;
     store.record_event(
         task.run_id,
         Some(task.id),
-        Some(task.agent_id),
+        Some(task.agent_id.clone()),
         None,
-        "review_comment",
-        body.trim().chars().take(120).collect(),
+        "review_thread_resolved",
+        thread_id.to_string(),
     )?;
     Ok(updated)
+}
+
+pub fn reassign_thread(
+    store: &Store,
+    review_id: ReviewId,
+    thread_id: uuid::Uuid,
+    agent_id: &str,
+) -> Result<ReviewRecord, StoreError> {
+    if agent_id.trim().is_empty() {
+        return Err(StoreError::Invalid("agent id must not be empty".into()));
+    }
+    let review = store.load_review(review_id)?;
+    if review.status != ReviewStatus::Pending {
+        return Err(StoreError::Invalid("review is not pending".into()));
+    }
+    if !review.threads.iter().any(|thread| thread.id == thread_id) {
+        return Err(StoreError::Invalid("thread does not exist".into()));
+    }
+    let agent_id = agent_id.trim().to_owned();
+    let updated = store.update_review(review_id, review.revision, |review| {
+        let thread = review
+            .threads
+            .iter_mut()
+            .find(|thread| thread.id == thread_id)
+            .expect("thread existence checked");
+        thread.agent_id = agent_id.clone();
+        Ok(())
+    })?;
+    let task = store.load_task(updated.task_id)?;
+    store.record_event(
+        task.run_id,
+        Some(task.id),
+        Some(task.agent_id.clone()),
+        None,
+        "review_thread_reassigned",
+        format!("{thread_id} -> {agent_id}"),
+    )?;
+    Ok(updated)
+}
+
+/// Legacy entry point, now opening a thread; kept for call sites that have
+/// not migrated to the thread API yet.
+pub fn add_comment(
+    store: &Store,
+    review_id: ReviewId,
+    anchor: ReviewAnchor,
+    body: &str,
+) -> Result<ReviewRecord, StoreError> {
+    open_thread(store, review_id, anchor, body)
 }
 
 pub fn resolve(
@@ -306,17 +681,26 @@ pub fn resolve(
             "cannot decide a superseded review version".into(),
         ));
     }
-    if !approved && review.comments.is_empty() && note.trim().is_empty() {
+    let unresolved = review.unresolved_threads();
+    if approved && !unresolved.is_empty() {
+        return Err(StoreError::Invalid(format!(
+            "approve blocked: {} unresolved thread(s); resolve or re-anchor them first",
+            unresolved.len()
+        )));
+    }
+    if !approved && unresolved.is_empty() && note.trim().is_empty() {
         return Err(StoreError::Invalid(
             "request changes requires a comment or overall note".into(),
         ));
     }
     let mut feedback = note.trim().to_owned();
-    for comment in &review.comments {
-        if !feedback.is_empty() {
-            feedback.push('\n');
+    for thread in &unresolved {
+        if let Some(last) = thread.messages.last() {
+            if !feedback.is_empty() {
+                feedback.push('\n');
+            }
+            feedback.push_str(&format!("{:?}: {}", thread.anchor, last.body));
         }
-        feedback.push_str(&format!("{:?}: {}", comment.anchor, comment.body));
     }
     let new_status = if approved {
         ReviewStatus::Approved
@@ -718,6 +1102,7 @@ mod tests {
             status: ReviewStatus::Pending,
             overall_note: String::new(),
             comments: Vec::new(),
+            threads: Vec::new(),
         };
         assert_eq!(record.artifact_text(), plan);
 
@@ -727,5 +1112,289 @@ mod tests {
             files: Vec::new(),
         });
         assert_eq!(record.artifact_text(), raw_diff);
+    }
+
+    fn store_with_task(plan_review: bool) -> (tempfile::TempDir, std::sync::Arc<Store>, TaskId) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("runtime.redb")).expect("store");
+        let run = store
+            .create_run(
+                None,
+                dir.path().to_path_buf(),
+                crate::model::Workflow::default(),
+                None,
+            )
+            .expect("create run");
+        let task = TaskRecord::new(
+            crate::model::GroupId(uuid::Uuid::new_v4()),
+            run.id,
+            None,
+            None,
+            0,
+            "agent-1".to_owned(),
+            "task".to_owned(),
+            "instructions".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            ReviewRequirements {
+                plan: if plan_review {
+                    ReviewMode::Required
+                } else {
+                    ReviewMode::Off
+                },
+                diff: ReviewMode::Off,
+            },
+        );
+        let task_id = task.id;
+        store.insert_task(&task).expect("insert task");
+        (dir, store, task_id)
+    }
+
+    #[test]
+    fn legacy_comments_migrate_into_threads_idempotently() {
+        let mut record = ReviewRecord {
+            format_version: 1,
+            revision: 1,
+            id: ReviewId(uuid::Uuid::new_v4()),
+            task_id: TaskId(uuid::Uuid::new_v4()),
+            kind: ReviewKind::Plan,
+            version: 1,
+            content: ReviewContent::Plan {
+                text: "line 1\nline 2\n".to_owned(),
+            },
+            status: ReviewStatus::Pending,
+            overall_note: String::new(),
+            comments: vec![ReviewComment {
+                id: uuid::Uuid::new_v4(),
+                anchor: ReviewAnchor::PlanLine { line: 2 },
+                body: "legacy note".to_owned(),
+                created_at_ms: 7,
+            }],
+            threads: Vec::new(),
+        };
+        record.migrate_legacy_comments();
+        assert_eq!(record.format_version, REVIEW_FORMAT_VERSION);
+        assert!(record.comments.is_empty());
+        assert_eq!(record.threads.len(), 1);
+        let thread = &record.threads[0];
+        assert_eq!(thread.status, ThreadStatus::Open);
+        assert_eq!(thread.anchor_text, "line 2");
+        assert_eq!(thread.messages.len(), 1);
+        assert_eq!(thread.messages[0].body, "legacy note");
+        assert_eq!(thread.messages[0].author, MessageAuthor::User);
+        assert_eq!(thread.effective_agent("agent-1"), "agent-1");
+
+        record.migrate_legacy_comments();
+        assert_eq!(record.threads.len(), 1, "migration is idempotent");
+
+        let mut approved = ReviewRecord {
+            status: ReviewStatus::Approved,
+            ..record.clone()
+        };
+        approved.comments = vec![ReviewComment {
+            id: uuid::Uuid::new_v4(),
+            anchor: ReviewAnchor::PlanLine { line: 1 },
+            body: "closed note".to_owned(),
+            created_at_ms: 9,
+        }];
+        approved.threads = Vec::new();
+        approved.migrate_legacy_comments();
+        assert_eq!(approved.threads[0].status, ThreadStatus::Resolved);
+    }
+
+    #[test]
+    fn thread_conversation_blocks_approval_until_resolved() {
+        let (_dir, store, task_id) = store_with_task(true);
+        let review = submit_plan(&store, task_id, "line 1\nline 2\n").expect("submit plan");
+        assert_eq!(review.status, ReviewStatus::Pending);
+
+        let updated = open_thread(
+            &store,
+            review.id,
+            ReviewAnchor::PlanLine { line: 2 },
+            "why line 2?",
+        )
+        .expect("open thread");
+        assert_eq!(updated.threads.len(), 1);
+        let thread_id = updated.threads[0].id;
+        assert_eq!(updated.threads[0].status, ThreadStatus::Open);
+        assert_eq!(updated.threads[0].agent_id, "agent-1");
+        assert_eq!(updated.threads[0].anchor_text, "line 2");
+
+        // the agent is notified through the existing task-chat pipe
+        let task = store.load_task(task_id).expect("task");
+        let last = task.messages.last().expect("notification message");
+        assert_eq!(last.body, "why line 2?");
+        assert_eq!(last.review_id, Some(review.id));
+        assert_eq!(last.author, MessageAuthor::User);
+
+        // the agent replies on the thread
+        let updated = reply_thread(
+            &store,
+            review.id,
+            thread_id,
+            MessageAuthor::Agent,
+            "because reasons",
+        )
+        .expect("agent reply");
+        assert_eq!(updated.threads[0].status, ThreadStatus::Answered);
+
+        // approve is blocked while the thread is unresolved
+        assert!(resolve(&store, task_id, review.id, true, "").is_err());
+
+        // a human follow-up re-opens the conversation
+        let updated = reply_thread(
+            &store,
+            review.id,
+            thread_id,
+            MessageAuthor::User,
+            "explain more",
+        )
+        .expect("user reply");
+        assert_eq!(updated.threads[0].status, ThreadStatus::Open);
+        assert_eq!(updated.threads[0].messages.len(), 3);
+
+        resolve_thread(&store, review.id, thread_id).expect("resolve thread");
+        let resolution = resolve(&store, task_id, review.id, true, "").expect("approve");
+        assert!(matches!(resolution, ReviewResolution::Active));
+    }
+
+    #[test]
+    fn changes_requested_feedback_contains_only_unresolved_threads() {
+        let (_dir, store, task_id) = store_with_task(true);
+        let review = submit_plan(&store, task_id, "a\nb\nc\n").expect("submit");
+        let first = open_thread(
+            &store,
+            review.id,
+            ReviewAnchor::PlanLine { line: 1 },
+            "first",
+        )
+        .expect("open first")
+        .threads[0]
+            .id;
+        let _second = open_thread(
+            &store,
+            review.id,
+            ReviewAnchor::PlanLine { line: 2 },
+            "second",
+        )
+        .expect("open second")
+        .threads[1]
+            .id;
+        resolve_thread(&store, review.id, first).expect("resolve first");
+        resolve(&store, task_id, review.id, false, "overall").expect("request changes");
+
+        let task = store.load_task(task_id).expect("task");
+        let feedback = task
+            .messages
+            .iter()
+            .find(|message| message.author == MessageAuthor::Reviewer)
+            .expect("reviewer feedback message");
+        assert!(feedback.body.contains("overall"));
+        assert!(feedback.body.contains("second"));
+        assert!(!feedback.body.contains("first"));
+        assert_eq!(feedback.review_id, Some(review.id));
+    }
+
+    #[test]
+    fn threads_carry_across_versions_and_reanchor_by_text() {
+        let (_dir, store, task_id) = store_with_task(true);
+        let v1 = submit_plan(&store, task_id, "a\nb\nc\n").expect("v1");
+        let opened = open_thread(&store, v1.id, ReviewAnchor::PlanLine { line: 2 }, "about b")
+            .expect("open thread");
+        let thread_id = opened.threads[0].id;
+
+        let v2 = submit_plan(&store, task_id, "a\nx\nb\nc\n").expect("v2");
+        assert_eq!(v2.version, 2);
+        assert_eq!(v2.threads.len(), 1);
+        assert_eq!(
+            v2.threads[0].id, thread_id,
+            "thread identity survives versions"
+        );
+        assert_eq!(v2.threads[0].anchor, ReviewAnchor::PlanLine { line: 3 });
+        assert_eq!(v2.threads[0].status, ThreadStatus::Open);
+        let old = store.load_review(v1.id).expect("load v1");
+        assert_eq!(old.status, ReviewStatus::Superseded);
+
+        // removing the anchored text makes the carried thread stale
+        let v3 = submit_plan(&store, task_id, "a\nx\nc\n").expect("v3");
+        assert_eq!(v3.threads.len(), 1);
+        assert_eq!(v3.threads[0].status, ThreadStatus::Stale);
+        assert!(resolve(&store, task_id, v3.id, true, "").is_err());
+        assert!(
+            reply_thread(&store, v3.id, thread_id, MessageAuthor::User, "hi").is_err(),
+            "stale threads reject replies"
+        );
+    }
+
+    #[test]
+    fn diff_threads_reanchor_by_text_and_side() {
+        let snapshot = |lines: &[(&str, Option<u32>, Option<u32>)]| DiffSnapshot {
+            raw: String::new(),
+            files: vec![DiffFile {
+                path: PathBuf::from("a.rs"),
+                old_path: None,
+                binary: false,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    new_start: 1,
+                    header: "@@ -1 +1 @@".to_owned(),
+                    lines: lines
+                        .iter()
+                        .map(|(text, old, new)| DiffLine {
+                            kind: DiffLineKind::Added,
+                            old_line: *old,
+                            new_line: *new,
+                            text: (*text).to_owned(),
+                        })
+                        .collect(),
+                }],
+            }],
+        };
+        let thread = ReviewThread {
+            id: uuid::Uuid::new_v4(),
+            anchor: ReviewAnchor::DiffLine {
+                path: PathBuf::from("a.rs"),
+                side: DiffSide::New,
+                line: 5,
+            },
+            anchor_text: "foo".to_owned(),
+            agent_id: "agent-1".to_owned(),
+            status: ThreadStatus::Open,
+            messages: Vec::new(),
+            created_at_ms: 0,
+        };
+        let content =
+            ReviewContent::Diff(snapshot(&[("bar", None, Some(1)), ("foo", None, Some(8))]));
+        let anchored = reanchor(&content, &thread).expect("reanchor finds shifted line");
+        assert_eq!(
+            anchored,
+            ReviewAnchor::DiffLine {
+                path: PathBuf::from("a.rs"),
+                side: DiffSide::New,
+                line: 8,
+            }
+        );
+        let gone = ReviewContent::Diff(snapshot(&[("bar", None, Some(1))]));
+        assert!(reanchor(&gone, &thread).is_none());
+    }
+
+    #[test]
+    fn reassign_thread_moves_the_conversation_to_another_agent() {
+        let (_dir, store, task_id) = store_with_task(true);
+        let review = submit_plan(&store, task_id, "a\nb\n").expect("submit");
+        let opened = open_thread(
+            &store,
+            review.id,
+            ReviewAnchor::PlanLine { line: 1 },
+            "question",
+        )
+        .expect("open thread");
+        let thread_id = opened.threads[0].id;
+
+        let updated = reassign_thread(&store, review.id, thread_id, "agent-2").expect("reassign");
+        assert_eq!(updated.threads[0].agent_id, "agent-2");
+        assert_eq!(updated.threads[0].effective_agent("agent-1"), "agent-2");
+        assert!(reassign_thread(&store, review.id, thread_id, "  ").is_err());
     }
 }
