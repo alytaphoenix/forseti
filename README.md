@@ -167,3 +167,7 @@ Key modules:
 - `src/mcp.rs` — per-agent MCP server
 - `src/sdk.rs` — Rust MCP client
 - `src/ui/` — canvas (sections, edges, blocks), workflow, chat, review, policy, and activity surfaces
+
+## License
+
+MIT © 2026 Alyta Phoenix — see [LICENSE](LICENSE).

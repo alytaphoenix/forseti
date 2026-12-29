@@ -182,9 +182,8 @@ impl TemplateCatalog {
 
 pub fn library_path() -> PathBuf {
     directories::ProjectDirs::from("com", "Forseti", "Forseti")
-        .expect("Forseti config directory")
-        .config_dir()
-        .join("library.json")
+        .map(|dirs| dirs.config_dir().join("library.json"))
+        .unwrap_or_else(|| PathBuf::from("library.json"))
 }
 
 pub fn load_library(path: &Path) -> Result<LibraryFile, LibraryError> {
