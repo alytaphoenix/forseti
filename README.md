@@ -1,5 +1,9 @@
 # Forseti
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/alytaphoenix/forseti/blob/main/LICENSE)
+
+![forseti header](.github/header.gif)
+
 Forseti is a native Rust workflow editor and enforcement runtime for brokered MCP agents. The iced GUI is the workflow designer, task chat console, plan/diff reviewer, approval surface, and audit viewer. External agents connect through a per-run `forseti-mcp` server; every tool call they make is authorized before execution.
 
 Forseti governs tool side effects routed through its broker. It does not contain an unsandboxed agent's built-in shell, filesystem, credentials, or direct network access. Brokered calls run with the executing Forseti process's permissions.
