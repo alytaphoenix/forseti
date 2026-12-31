@@ -9,7 +9,7 @@ use crate::{
     dispatch::RunServices,
     model::{
         AgentMember, AgentMode, GroupFlow, GroupId, NodeId, NodeKind, ReviewMode,
-        ReviewRequirements, RunId, StartPolicy, TaskId,
+        ReviewRequirements, ReviewerKind, RunId, StartPolicy, TaskId,
     },
     run::{PendingAgentGroup, RunStatus, RunStep, Runner},
     store::{CallStatus, RunLifecycle, RunRecord, Store, StoreError},
@@ -144,7 +144,8 @@ impl ExternalRuntime {
                 RunStep::Execute(execution) => {
                     self.save_runner(&run, runner)?;
                     let id = execution.node_id;
-                    let mut execution = Box::pin(execution.execute());
+                    let store = self.store.clone();
+                    let mut execution = Box::pin(execution.execute(&store));
                     let mut last_renewal = Instant::now();
                     let result = loop {
                         tokio::select! {
@@ -420,6 +421,37 @@ impl ExternalRuntime {
         Ok(())
     }
 
+    pub async fn resolve_agent_review(
+        &self,
+        run_id: RunId,
+        task_id: TaskId,
+        review_id: crate::review::ReviewId,
+        agent_id: &str,
+        approved: bool,
+        note: &str,
+    ) -> Result<(), ExternalError> {
+        let task = self.store.load_task(task_id)?;
+        if task.run_id != run_id {
+            return Err(ExternalError::Invalid("review is not part of this run".into()));
+        }
+        let resolution = crate::review::resolve_agent(
+            &self.store,
+            task_id,
+            review_id,
+            agent_id,
+            approved,
+            note,
+        )?;
+        if let crate::review::ReviewResolution::Complete(text) = resolution {
+            let task = self.store.load_task(task_id)?;
+            if task.stage == TaskStage::Active {
+                self.complete_task(task_id, &text).await?;
+            }
+        }
+        self.pump(run_id).await?;
+        Ok(())
+    }
+
     pub async fn delegate(
         &self,
         run_id: RunId,
@@ -484,7 +516,7 @@ impl ExternalRuntime {
         }
         let reviews = parent
             .as_ref()
-            .map(|task| task.reviews)
+            .map(|task| task.reviews.clone())
             .unwrap_or(spec.reviews);
         let catalog = agent_catalog(&run)?;
         let inputs = parent
@@ -518,7 +550,7 @@ impl ExternalRuntime {
                 spec.instructions.trim().to_owned(),
                 inputs.clone(),
                 tools,
-                reviews,
+                reviews.clone(),
             );
             group.member_task_ids.push(task.id);
             tasks.push(task);
@@ -768,7 +800,7 @@ impl ExternalRuntime {
                 member.instructions.clone(),
                 member.values.clone(),
                 member.tools.clone(),
-                member.reviews,
+                member.reviews.clone(),
             );
             task.id = member.task_id;
             group.member_task_ids.push(task.id);
@@ -1225,6 +1257,7 @@ pub fn validate_external(workflow: &crate::model::Workflow) -> Result<(), String
         lease_until_ms: 0,
         parent: None,
         conversation: None,
+        delivery_operations: BTreeMap::new(),
         created_at_ms: 0,
         updated_at_ms: 0,
     })
@@ -1236,6 +1269,7 @@ pub fn validate_external(workflow: &crate::model::Workflow) -> Result<(), String
             "forseti_submit_plan",
             "forseti_submit_diff",
             "forseti_reply_thread",
+            "forseti_resolve_review",
             "forseti_delegate",
             "forseti_start_tasks",
             "forseti_collect_tasks",
@@ -1248,8 +1282,9 @@ pub fn validate_external(workflow: &crate::model::Workflow) -> Result<(), String
                 }
             }
         }
+        validate_reviewer_assignments(workflow, &catalog)?;
         Ok(())
-    })
+     })
     .map_err(|error| error.to_string())?
 }
 
@@ -1257,6 +1292,61 @@ pub fn validate_external(workflow: &crate::model::Workflow) -> Result<(), String
 mod tests {
     use super::*;
     use crate::model::{AgentDefinition, CommandTool, NodeKind, Point, PortId, Workflow};
+
+    #[test]
+    fn contract_reviewer_must_be_a_separate_external_agent() {
+        let mut workflow = crate::model::Workflow::default();
+        let contract = workflow.add_node(
+            NodeKind::Contract(crate::model::ContractDefinition {
+                sections: vec![crate::model::ContractSection::Static("work".into())],
+                reviews: ReviewRequirements {
+                    plan: ReviewMode::Required,
+                    diff: ReviewMode::Off,
+                    reviewer: ReviewerKind::AgentThenHuman,
+                    reviewer_agent_id: Some("reviewer".into()),
+                },
+            }),
+            crate::model::Point::default(),
+            None,
+        );
+        let target = workflow.add_node(
+            NodeKind::Agent(crate::model::AgentDefinition {
+                agent_id: "target".into(),
+                mode: AgentMode::External,
+                ..crate::model::AgentDefinition::default()
+            }),
+            crate::model::Point::default(),
+            None,
+        );
+        let reviewer = workflow.add_node(
+            NodeKind::Agent(crate::model::AgentDefinition {
+                agent_id: "reviewer".into(),
+                mode: AgentMode::External,
+                ..crate::model::AgentDefinition::default()
+            }),
+            crate::model::Point::default(),
+            None,
+        );
+        workflow.connect(contract, crate::model::PortId::Out, target, crate::model::PortId::In).expect("contract");
+        workflow.validate().expect("valid reviewer graph");
+        validate_external(&workflow).expect("separate reviewer");
+
+        let mut self_review = workflow.clone();
+        if let Some(node) = self_review.nodes.get_mut(&contract) {
+            let NodeKind::Contract(definition) = &mut node.kind else { unreachable!() };
+            definition.reviews.reviewer_agent_id = Some("target".into());
+        }
+        assert!(validate_external(&self_review).is_err());
+
+        let mut human = workflow.clone();
+        if let Some(node) = human.nodes.get_mut(&contract) {
+            let NodeKind::Contract(definition) = &mut node.kind else { unreachable!() };
+            definition.reviews.reviewer = ReviewerKind::Human;
+            definition.reviews.reviewer_agent_id = Some("retained-unknown".into());
+        }
+        validate_external(&human).expect("Human ignores retained reviewer ID");
+        drop(reviewer);
+    }
 
     #[test]
     fn orchestrator_discovery_control_cannot_be_shadowed() {
@@ -1286,6 +1376,82 @@ mod tests {
             "tool forseti_orchestrator_workers shadows a control name"
         );
     }
+}
+
+fn validate_reviewer_assignments(
+    workflow: &crate::model::Workflow,
+    catalog: &BTreeMap<String, Vec<crate::model::AgentTool>>,
+) -> Result<(), String> {
+    for node in workflow.nodes.values() {
+        let (target_id, target_members, own_reviews) = match &node.kind {
+            NodeKind::Agent(agent) => (
+                node.id,
+                BTreeSet::from([agent.agent_id.clone()]),
+                agent.reviews.clone(),
+            ),
+            NodeKind::AgentGroup(group) => (
+                node.id,
+                group
+                    .members
+                    .iter()
+                    .map(|member| member.agent_id.clone())
+                    .collect(),
+                group.reviews.clone(),
+            ),
+            _ => continue,
+        };
+        let reviews = workflow
+            .edges
+            .iter()
+            .find(|edge| {
+                edge.to == node.id
+                    && edge.to_port == crate::model::PortId::In
+                    && workflow.nodes.get(&edge.from).is_some_and(|source| {
+                        matches!(source.kind, NodeKind::Contract(_))
+                    })
+            })
+            .and_then(|edge| workflow.nodes.get(&edge.from))
+            .and_then(|source| match &source.kind {
+                NodeKind::Contract(definition) => Some(definition.reviews.clone()),
+                _ => None,
+            })
+            .unwrap_or(own_reviews);
+        if (reviews.plan == ReviewMode::Off && reviews.diff == ReviewMode::Off)
+            || reviews.reviewer == ReviewerKind::Human
+        {
+            continue;
+        }
+        let reviewer_id = reviews.reviewer_agent_id.as_deref().unwrap_or("");
+        if target_members.contains(reviewer_id) {
+            return Err(format!(
+                "{}: reviewer agent {reviewer_id} cannot review its own target agent or group",
+                node.title
+            ));
+        }
+        let allowed = workflow.nodes.values().any(|candidate| {
+            if candidate.id == target_id {
+                return false;
+            }
+            match &candidate.kind {
+                NodeKind::Agent(agent) => {
+                    matches!(agent.mode, AgentMode::External | AgentMode::Orchestrator)
+                        && agent.agent_id == reviewer_id
+                }
+                NodeKind::AgentGroup(group) => group
+                    .members
+                    .iter()
+                    .any(|member| member.agent_id == reviewer_id),
+                _ => false,
+            }
+        });
+        if !allowed || !catalog.contains_key(reviewer_id) {
+            return Err(format!(
+                "{}: reviewer agent {reviewer_id} is unknown, embedded, or not a separate external agent",
+                node.title
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn ensure_review_ready(task: &TaskRecord, store: &Store) -> Result<bool, ExternalError> {

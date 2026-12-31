@@ -240,6 +240,7 @@ async fn chat_and_reviews_preserve_versions_and_anchors() {
             reviews: ReviewRequirements {
                 plan: ReviewMode::Required,
                 diff: ReviewMode::Required,
+                ..ReviewRequirements::default()
             },
         });
     }

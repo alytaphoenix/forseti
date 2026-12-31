@@ -14,7 +14,7 @@ use crate::{
     library::{self, LibraryFile, TemplateCatalog, TemplateId},
     model::{
         AgentMode, AgentSessionId, DecisionMode, DecisionOption, DecisionProvider, DecisionRule,
-        DockView, Edge, EndTarget, FilePredicate, GithubPrAction, GroupFlow, GroupId, HttpMethod,
+        DockView, Edge, EndTarget, FilePredicate, GitAction, GithubPrAction, GroupFlow, GroupId, HttpMethod,
         HumanGateParameter, JiraAction, LogicOperation, MAX_DECISION_OPTIONS, NodeId, NodeKind,
         Point, PortId, Predicate, Rect, ReviewMode, ReviewRequirements, RunId, SectionId,
         StartInput, StartInputKind, StartPolicy, StartSource, StartValues, TabId, TaskId, Value,
@@ -233,6 +233,42 @@ pub struct SaveTemplateForm {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractSectionKind {
+    Static,
+    Skill,
+    Input,
+}
+
+impl ContractSectionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Static => "Static",
+            Self::Skill => "Skill",
+            Self::Input => "Input",
+        }
+    }
+}
+
+fn contract_section_text(section: &crate::model::ContractSection) -> String {
+    match section {
+        crate::model::ContractSection::Static(text) => text.clone(),
+        crate::model::ContractSection::Skill(path) => path.display().to_string(),
+        crate::model::ContractSection::Input => String::new(),
+    }
+}
+
+fn review_requirements_mut(
+    kind: &mut NodeKind,
+) -> Option<&mut crate::model::ReviewRequirements> {
+    match kind {
+        NodeKind::Agent(agent) => Some(&mut agent.reviews),
+        NodeKind::AgentGroup(group) => Some(&mut group.reviews),
+        NodeKind::Contract(contract) => Some(&mut contract.reviews),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentField {
     BaseUrl,
     ApiKeyEnv,
@@ -343,6 +379,10 @@ pub enum StageField {
     EnvName,
     PredicatePattern,
     GhPath,
+    GitPath,
+    GitMessage,
+    GitRemote,
+    GitBranch,
     Repo,
     Reference,
     Title,
@@ -492,10 +532,14 @@ pub enum Message {
     NewConversation,
     SetNodeTitle(NodeId, String),
     ChatEdited(NodeId, text_editor::Action),
+    ContractEdited(NodeId, usize, text_editor::Action),
+    SetContractSectionText(NodeId, usize, String),
     SetNodePathString(NodeId, PathField, String),
     BrowseNodePath(NodeId, BrowseKind),
     BrowseFinished(TabId, NodeId, BrowseKind, Option<PathBuf>),
     SetAgentField(NodeId, AgentField, String),
+    SetReviewer(NodeId, crate::model::ReviewerKind),
+    SetReviewerAgent(NodeId, String),
     SetAgentRouteEnabled(NodeId, bool),
     SetAgentRouteStrategy(NodeId, crate::model::RouteStrategy),
     SetModelTargetMode(NodeId, crate::model::ModelTargetTier, ModelTargetMode),
@@ -540,6 +584,16 @@ pub enum Message {
     AddContainerArg(NodeId),
     RemoveContainerArg(NodeId, usize),
     SetContainerArg(NodeId, usize, String),
+    AddContractSection(NodeId, crate::model::ContractSection),
+    RemoveContractSection(NodeId, usize),
+    MoveContractSectionUp(NodeId, usize),
+    MoveContractSectionDown(NodeId, usize),
+    SetContractSectionKind(NodeId, usize, ContractSectionKind),
+    SetContractSkill(NodeId, usize, String),
+    SetContractPlanReview(NodeId, ReviewMode),
+    SetContractDiffReview(NodeId, ReviewMode),
+    SetContractReviewer(NodeId, crate::model::ReviewerKind),
+    SetContractReviewerAgent(NodeId, String),
     AddAgentSkill(NodeId),
     RemoveAgentSkill(NodeId, usize),
     SetAgentSkill(NodeId, usize, String),
@@ -548,6 +602,7 @@ pub enum Message {
     SetHttpHeader(NodeId, usize, HttpHeaderField, String),
     SetGithubPrAction(NodeId, GithubPrAction),
     SetGithubPrDraft(NodeId, bool),
+    SetGitAction(NodeId, GitAction),
     SetJiraAction(NodeId, JiraAction),
     SetCodeLanguage(NodeId, String),
     SetLogicOperation(NodeId, LogicOperation),
@@ -647,8 +702,8 @@ pub enum Message {
     SetAgentId(NodeId, String),
     SetAgentStart(NodeId, StartPolicy),
     SetAgentSchedule(NodeId, String),
-    SetAgentPlanReview(NodeId, ReviewMode),
-    SetAgentDiffReview(NodeId, ReviewMode),
+    SetPlanReview(NodeId, ReviewMode),
+    SetDiffReview(NodeId, ReviewMode),
     AddGroupMember(NodeId),
     RemoveGroupMember(NodeId, usize),
     SetGroupMemberAgent(NodeId, usize, String),
@@ -656,8 +711,6 @@ pub enum Message {
     SetGroupFlow(NodeId, GroupFlow),
     SetGroupStart(NodeId, StartPolicy),
     SetGroupSchedule(NodeId, String),
-    SetGroupPlanReview(NodeId, ReviewMode),
-    SetGroupDiffReview(NodeId, ReviewMode),
     SelectOutput(NodeId),
     CopyOutput(NodeId),
     SaveOutput(NodeId),
@@ -780,6 +833,7 @@ pub struct WorkflowTab {
     pub inspector_drafts: BTreeMap<(NodeId, String), String>,
     pub schedule_drafts: BTreeMap<NodeId, String>,
     pub chat_contents: BTreeMap<NodeId, text_editor::Content>,
+    pub contract_contents: BTreeMap<(NodeId, usize), text_editor::Content>,
     pub output_contents: BTreeMap<NodeId, text_editor::Content>,
     pub output_selected: Option<NodeId>,
     pub selected_run: Option<RunId>,
@@ -841,6 +895,17 @@ impl WorkflowTab {
                 _ => None,
             })
             .collect();
+        let mut contract_contents = BTreeMap::new();
+        for node in workflow.nodes.values() {
+            if let NodeKind::Contract(contract) = &node.kind {
+                for (index, section) in contract.sections.iter().enumerate() {
+                    contract_contents.insert(
+                        (node.id, index),
+                        text_editor::Content::with_text(&contract_section_text(section)),
+                    );
+                }
+            }
+        }
         let output_selected = workflow
             .nodes
             .values()
@@ -899,6 +964,7 @@ impl WorkflowTab {
             inspector_drafts: BTreeMap::new(),
             schedule_drafts: BTreeMap::new(),
             chat_contents,
+            contract_contents,
             output_contents: BTreeMap::new(),
             output_selected,
             selected_run: None,
@@ -1314,9 +1380,6 @@ impl Forseti {
         let Some(node) = self.active_tab_mut().workflow.nodes.get(&id).cloned() else {
             return;
         };
-        self.active_tab_mut()
-            .field_errors
-            .retain(|(node, _), _| *node != id);
         let start = match &node.kind {
             NodeKind::Agent(agent) => Some(agent.start),
             NodeKind::AgentGroup(group) => Some(group.start),
@@ -1384,6 +1447,11 @@ impl Forseti {
                     pull_request.timeout_secs.to_string(),
                 );
             }
+            NodeKind::Git(git) => {
+                self.active_tab_mut()
+                    .inspector_drafts
+                    .insert((id, "timeout".into()), git.timeout_secs.to_string());
+            }
             NodeKind::JiraIssue(issue) => {
                 self.active_tab_mut()
                     .inspector_drafts
@@ -1395,6 +1463,32 @@ impl Forseti {
                     .insert((id, "max_bytes".into()), max_bytes.to_string());
             }
             _ => {}
+        }
+        if matches!(&node.kind, NodeKind::Contract(_)) {
+            self.rebuild_contract_editors(id);
+        }
+    }
+
+    fn rebuild_contract_editors(&mut self, id: NodeId) {
+        let sections = self
+            .active_tab()
+            .workflow
+            .nodes
+            .get(&id)
+            .and_then(|node| match &node.kind {
+                NodeKind::Contract(contract) => Some(contract.sections.clone()),
+                _ => None,
+            });
+        let Some(sections) = sections else {
+            return;
+        };
+        let tab = self.active_tab_mut();
+        tab.contract_contents.retain(|(node_id, _), _| *node_id != id);
+        for (index, section) in sections.iter().enumerate() {
+            tab.contract_contents.insert(
+                (id, index),
+                text_editor::Content::with_text(&contract_section_text(section)),
+            );
         }
     }
 
@@ -1978,6 +2072,7 @@ impl Forseti {
     }
 
     fn advance_run(&mut self, tab_id: TabId) -> Task<Message> {
+        let store = self.store.clone();
         let Some(tab) = self.tabs.get_mut(&tab_id) else {
             return Task::none();
         };
@@ -1989,11 +2084,19 @@ impl Forseti {
         match step {
             RunStep::Execute(execution) => {
                 let node_id = execution.node_id;
-                let (task, handle) =
-                    Task::perform(async move { execution.execute().await }, move |result| {
+                let store = store.clone();
+                let (task, handle) = Task::perform(
+                    async move {
+                        match store {
+                            Some(store) => execution.execute(&store).await,
+                            None => Err(crate::run::NodeFailure::new("run store is unavailable")),
+                        }
+                    },
+                    move |result| {
                         Message::NodeFinished(tab_id, generation, node_id, result)
-                    })
-                    .abortable();
+                    },
+                )
+                .abortable();
                 if let Some(tab) = self.tabs.get_mut(&tab_id) {
                     tab.run_handle = Some(handle);
                     tab.run_status = AppRunStatus::Running;
@@ -2266,7 +2369,7 @@ impl Forseti {
             return Task::none();
         }
         let pending = self.active_tab().runtime_reviews.iter().any(|review| {
-            review.id == review_id && review.status == crate::review::ReviewStatus::Pending
+            review.id == review_id && review.waiting_for_human()
         });
         if !pending {
             return Task::none();
@@ -2299,6 +2402,14 @@ impl Forseti {
         ) else {
             return Task::none();
         };
+        let human_pending = self.active_tab().runtime_reviews.iter().any(|review| {
+            review.id == review_id
+                && review.task_id == task_id
+                && review.waiting_for_human()
+        });
+        if !human_pending {
+            return Task::none();
+        }
         let note = self.active_tab().decision_note.clone();
         let submission = ReviewSubmission::Decision(review_id);
         self.active_tab_mut().review_submission = Some(submission.clone());
@@ -2407,6 +2518,7 @@ impl Forseti {
                     } else {
                         ReviewMode::Off
                     },
+                    ..ReviewRequirements::default()
                 },
             )
         };
@@ -2620,6 +2732,9 @@ impl Forseti {
         if let Some(id) = self.active_tab_mut().selected_node.take() {
             if self.active_tab_mut().workflow.remove_node(id) {
                 self.active_tab_mut().chat_contents.remove(&id);
+                self.active_tab_mut()
+                    .contract_contents
+                    .retain(|(node_id, _), _| *node_id != id);
                 self.active_tab_mut().output_contents.remove(&id);
                 self.active_tab_mut()
                     .inspector_drafts
@@ -2662,6 +2777,9 @@ impl Forseti {
             match self.active_tab_mut().workflow.duplicate_node(id) {
                 Ok(new_id) => {
                     if let Some(node) = self.active_tab_mut().workflow.nodes.get(&new_id).cloned() {
+                        if matches!(&node.kind, NodeKind::Contract(_)) {
+                            self.rebuild_contract_editors(new_id);
+                        }
                         if let NodeKind::Chat { text } = node.kind {
                             self.active_tab_mut()
                                 .chat_contents
@@ -2850,9 +2968,7 @@ impl Forseti {
                     }
                 }
                 for review in &activity.reviews {
-                    if review.status == crate::review::ReviewStatus::Pending
-                        && review_is_current(review, &activity.tasks)
-                    {
+                    if review.waiting_for_human() && review_is_current(review, &activity.tasks) {
                         review_ids.insert(review.id.0);
                     }
                 }
@@ -2865,9 +2981,7 @@ impl Forseti {
                     }
                 }
                 for review in &tab.runtime_reviews {
-                    if review.status == crate::review::ReviewStatus::Pending
-                        && review_is_current(review, &tab.runtime_tasks)
-                    {
+                    if review.waiting_for_human() && review_is_current(review, &tab.runtime_tasks) {
                         review_ids.insert(review.id.0);
                     }
                 }
@@ -2961,7 +3075,7 @@ impl Forseti {
                     }
                     if let Some(activity) = self.activity_by_run.get(&run.id) {
                         for review in &activity.reviews {
-                            if review.status == crate::review::ReviewStatus::Pending
+                            if review.waiting_for_human()
                                 && review_is_current(review, &activity.tasks)
                             {
                                 target = Some((run.id, review.task_id, review.id));
@@ -2970,7 +3084,7 @@ impl Forseti {
                         }
                     } else if self.active_tab().selected_run == Some(run.id) {
                         for review in &self.active_tab().runtime_reviews {
-                            if review.status == crate::review::ReviewStatus::Pending
+                            if review.waiting_for_human()
                                 && review_is_current(review, &self.active_tab().runtime_tasks)
                             {
                                 target = Some((run.id, review.task_id, review.id));
@@ -3116,9 +3230,7 @@ impl Forseti {
                     }
                 }
                 for review in &activity.reviews {
-                    if review.status == crate::review::ReviewStatus::Pending
-                        && review_is_current(review, &activity.tasks)
-                    {
+                    if review.waiting_for_human() && review_is_current(review, &activity.tasks) {
                         if let Some(task) =
                             activity.tasks.iter().find(|task| task.id == review.task_id)
                         {
@@ -3993,6 +4105,7 @@ fn stage_timeout_mut(kind: &mut NodeKind) -> Option<&mut u64> {
         NodeKind::RestOutput(request) => Some(&mut request.timeout_secs),
         NodeKind::Decision(definition) => Some(&mut definition.model.timeout_secs),
         NodeKind::GithubPr(pull_request) => Some(&mut pull_request.timeout_secs),
+        NodeKind::Git(git) => Some(&mut git.timeout_secs),
         NodeKind::JiraIssue(issue) => Some(&mut issue.timeout_secs),
         _ => None,
     }
@@ -4010,6 +4123,7 @@ fn stage_working_dir_mut(kind: &mut NodeKind) -> Option<&mut Option<PathBuf>> {
     match kind {
         NodeKind::CodeStage(stage) => Some(&mut stage.working_dir),
         NodeKind::GithubPr(pull_request) => Some(&mut pull_request.working_dir),
+        NodeKind::Git(git) => Some(&mut git.working_dir),
         _ => None,
     }
 }
@@ -4934,6 +5048,67 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::ContractEdited(id, index, action) => {
+            if app.run_active() {
+                return Task::none();
+            }
+            let text = {
+                let tab = app.active_tab_mut();
+                let Some(content) = tab.contract_contents.get_mut(&(id, index)) else {
+                    return Task::none();
+                };
+                content.perform(action);
+                content.text()
+            };
+            if let Some(NodeKind::Contract(contract)) = app
+                .active_tab_mut()
+                .workflow
+                .nodes
+                .get_mut(&id)
+                .map(|node| &mut node.kind)
+            {
+                if let Some(crate::model::ContractSection::Static(section_text)) =
+                    contract.sections.get_mut(index)
+                {
+                    *section_text = text;
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetContractSectionText(id, index, value) => {
+            if !app.run_active() {
+                let changed = if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    if let Some(crate::model::ContractSection::Static(text)) =
+                        contract.sections.get_mut(index)
+                    {
+                        *text = value.clone();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    if let Some(content) = app
+                        .active_tab_mut()
+                        .contract_contents
+                        .get_mut(&(id, index))
+                    {
+                        *content = text_editor::Content::with_text(&value);
+                    }
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
         Message::SetNodePathString(id, field, value) => {
             if !app.run_active() {
                 if let Some(node) = app.active_tab_mut().workflow.nodes.get_mut(&id) {
@@ -4960,6 +5135,10 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                         }
                         (NodeKind::GithubPr(pull_request), PathField::StageWorkingDirectory) => {
                             pull_request.working_dir = Some(PathBuf::from(value));
+                            app.mark_dirty();
+                        }
+                        (NodeKind::Git(git), PathField::StageWorkingDirectory) => {
+                            git.working_dir = Some(PathBuf::from(value));
                             app.mark_dirty();
                         }
                         _ => {}
@@ -4992,6 +5171,9 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                             }
                             (NodeKind::GithubPr(pull_request), BrowseKind::WorkingDirectory) => {
                                 pull_request.working_dir = Some(path)
+                            }
+                            (NodeKind::Git(git), BrowseKind::WorkingDirectory) => {
+                                git.working_dir = Some(path)
                             }
                             (NodeKind::FileRead { path: slot, .. }, BrowseKind::StageFile)
                             | (NodeKind::FileCheck { path: slot, .. }, BrowseKind::StageFile)
@@ -5827,6 +6009,9 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                 (NodeKind::GithubPr(pull_request), StageField::GhPath) => {
                     pull_request.gh_path = value
                 }
+                (NodeKind::GithubPr(pull_request), StageField::GitPath) => {
+                    pull_request.git_path = value
+                }
                 (NodeKind::GithubPr(pull_request), StageField::Repo) => pull_request.repo = value,
                 (NodeKind::GithubPr(pull_request), StageField::Reference) => {
                     pull_request.reference = value
@@ -5834,6 +6019,10 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                 (NodeKind::GithubPr(pull_request), StageField::Title) => pull_request.title = value,
                 (NodeKind::GithubPr(pull_request), StageField::Base) => pull_request.base = value,
                 (NodeKind::GithubPr(pull_request), StageField::Head) => pull_request.head = value,
+                (NodeKind::Git(git), StageField::GitPath) => git.git_path = value,
+                (NodeKind::Git(git), StageField::GitMessage) => git.message = value,
+                (NodeKind::Git(git), StageField::GitRemote) => git.remote = value,
+                (NodeKind::Git(git), StageField::GitBranch) => git.branch = value,
                 (NodeKind::JiraIssue(issue), StageField::Project) => issue.project = value,
                 (NodeKind::JiraIssue(issue), StageField::IssueKey) => issue.issue_key = value,
                 (NodeKind::JiraIssue(issue), StageField::IssueType) => issue.issue_type = value,
@@ -5999,6 +6188,228 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::AddContractSection(id, section) => {
+            if !app.run_active() {
+                let changed = if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    contract.sections.push(section);
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    app.rebuild_contract_editors(id);
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::RemoveContractSection(id, index) => {
+            if !app.run_active() {
+                let changed = if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    if index < contract.sections.len() {
+                        contract.sections.remove(index);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    app.rebuild_contract_editors(id);
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::MoveContractSectionUp(id, index) => {
+            if !app.run_active() {
+                let changed = if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    if index > 0 && index < contract.sections.len() {
+                        contract.sections.swap(index - 1, index);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    app.rebuild_contract_editors(id);
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::MoveContractSectionDown(id, index) => {
+            if !app.run_active() {
+                let changed = if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    if index + 1 < contract.sections.len() {
+                        contract.sections.swap(index, index + 1);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    app.rebuild_contract_editors(id);
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetContractSectionKind(id, index, kind) => {
+            if !app.run_active() {
+                let changed = if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    let Some(section) = contract.sections.get_mut(index) else {
+                        return Task::none();
+                    };
+                    let text = contract_section_text(section);
+                    *section = match kind {
+                        ContractSectionKind::Static => {
+                            crate::model::ContractSection::Static(text)
+                        }
+                        ContractSectionKind::Skill => {
+                            crate::model::ContractSection::Skill(PathBuf::from(text))
+                        }
+                        ContractSectionKind::Input => crate::model::ContractSection::Input,
+                    };
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    app.rebuild_contract_editors(id);
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetContractSkill(id, index, value) => {
+            if !app.run_active() {
+                let changed = if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    if let Some(crate::model::ContractSection::Skill(path)) =
+                        contract.sections.get_mut(index)
+                    {
+                        *path = PathBuf::from(value.clone());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    if let Some(content) = app
+                        .active_tab_mut()
+                        .contract_contents
+                        .get_mut(&(id, index))
+                    {
+                        *content = text_editor::Content::with_text(&value);
+                    }
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetContractPlanReview(id, mode) => {
+            if !app.run_active() {
+                if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    contract.reviews.plan = mode;
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetContractDiffReview(id, mode) => {
+            if !app.run_active() {
+                if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    contract.reviews.diff = mode;
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetContractReviewer(id, reviewer) => {
+            if !app.run_active() {
+                if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    contract.reviews.reviewer = reviewer;
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetContractReviewerAgent(id, value) => {
+            if !app.run_active() {
+                if let Some(NodeKind::Contract(contract)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    contract.reviews.reviewer_agent_id = Some(value);
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
         Message::AddAgentSkill(id) => {
             if !app.run_active() {
                 if let Some(NodeKind::Agent(agent)) = app
@@ -6113,6 +6524,21 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                     .map(|node| &mut node.kind)
                 {
                     pull_request.action = action;
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetGitAction(id, action) => {
+            if !app.run_active() {
+                if let Some(NodeKind::Git(git)) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .map(|node| &mut node.kind)
+                {
+                    git.action = action;
                     app.mark_dirty();
                 }
             }
@@ -6762,7 +7188,7 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                 return Task::none();
             };
             let pending_owned = app.active_tab().runtime_reviews.iter().any(|review| {
-                review.id == review_id && review.status == crate::review::ReviewStatus::Pending
+                review.id == review_id && review.waiting_for_human()
             }) && app.selected_is_owned();
             if !pending_owned {
                 return Task::none();
@@ -7085,6 +7511,46 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        Message::SetReviewer(id, reviewer) => {
+            let managed = app.active_tab().workflow.contract_reviews(id).is_some()
+                && matches!(
+                    app.active_tab().workflow.nodes.get(&id).map(|node| &node.kind),
+                    Some(NodeKind::Agent(_) | NodeKind::AgentGroup(_))
+                );
+            if !app.run_active() && !managed {
+                if let Some(reviews) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .and_then(|node| review_requirements_mut(&mut node.kind))
+                {
+                    reviews.reviewer = reviewer;
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
+        Message::SetReviewerAgent(id, value) => {
+            let managed = app.active_tab().workflow.contract_reviews(id).is_some()
+                && matches!(
+                    app.active_tab().workflow.nodes.get(&id).map(|node| &node.kind),
+                    Some(NodeKind::Agent(_) | NodeKind::AgentGroup(_))
+                );
+            if !app.run_active() && !managed {
+                if let Some(reviews) = app
+                    .active_tab_mut()
+                    .workflow
+                    .nodes
+                    .get_mut(&id)
+                    .and_then(|node| review_requirements_mut(&mut node.kind))
+                {
+                    reviews.reviewer_agent_id = Some(value);
+                    app.mark_dirty();
+                }
+            }
+            Task::none()
+        }
         Message::SetAgentRouteEnabled(id, enabled) => {
             if !app.run_active() {
                 if let Some(NodeKind::Agent(agent)) = app
@@ -7308,31 +7774,41 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
             }
             Task::none()
         }
-        Message::SetAgentPlanReview(id, mode) => {
-            if !app.run_active() {
-                if let Some(NodeKind::Agent(agent)) = app
+        Message::SetPlanReview(id, mode) => {
+            let managed = app.active_tab().workflow.contract_reviews(id).is_some()
+                && matches!(
+                    app.active_tab().workflow.nodes.get(&id).map(|node| &node.kind),
+                    Some(NodeKind::Agent(_) | NodeKind::AgentGroup(_))
+                );
+            if !app.run_active() && !managed {
+                if let Some(reviews) = app
                     .active_tab_mut()
                     .workflow
                     .nodes
                     .get_mut(&id)
-                    .map(|node| &mut node.kind)
+                    .and_then(|node| review_requirements_mut(&mut node.kind))
                 {
-                    agent.reviews.plan = mode;
+                    reviews.plan = mode;
                     app.mark_dirty();
                 }
             }
             Task::none()
         }
-        Message::SetAgentDiffReview(id, mode) => {
-            if !app.run_active() {
-                if let Some(NodeKind::Agent(agent)) = app
+        Message::SetDiffReview(id, mode) => {
+            let managed = app.active_tab().workflow.contract_reviews(id).is_some()
+                && matches!(
+                    app.active_tab().workflow.nodes.get(&id).map(|node| &node.kind),
+                    Some(NodeKind::Agent(_) | NodeKind::AgentGroup(_))
+                );
+            if !app.run_active() && !managed {
+                if let Some(reviews) = app
                     .active_tab_mut()
                     .workflow
                     .nodes
                     .get_mut(&id)
-                    .map(|node| &mut node.kind)
+                    .and_then(|node| review_requirements_mut(&mut node.kind))
                 {
-                    agent.reviews.diff = mode;
+                    reviews.diff = mode;
                     app.mark_dirty();
                 }
             }
@@ -7461,36 +7937,6 @@ pub fn update(app: &mut Forseti, message: Message) -> Task<Message> {
                     }
                 }
                 Err(error) => app.set_draft_error(id, "schedule", error),
-            }
-            Task::none()
-        }
-        Message::SetGroupPlanReview(id, mode) => {
-            if !app.run_active() {
-                if let Some(NodeKind::AgentGroup(group)) = app
-                    .active_tab_mut()
-                    .workflow
-                    .nodes
-                    .get_mut(&id)
-                    .map(|node| &mut node.kind)
-                {
-                    group.reviews.plan = mode;
-                    app.mark_dirty();
-                }
-            }
-            Task::none()
-        }
-        Message::SetGroupDiffReview(id, mode) => {
-            if !app.run_active() {
-                if let Some(NodeKind::AgentGroup(group)) = app
-                    .active_tab_mut()
-                    .workflow
-                    .nodes
-                    .get_mut(&id)
-                    .map(|node| &mut node.kind)
-                {
-                    group.reviews.diff = mode;
-                    app.mark_dirty();
-                }
             }
             Task::none()
         }
@@ -8294,6 +8740,78 @@ mod tests {
     }
 
     #[test]
+    fn contract_editor_sections_reorder_and_policy() {
+        let mut workflow = Workflow::default();
+        let id = workflow.add_node(
+            NodeKind::Contract(crate::model::ContractDefinition {
+                sections: vec![
+                    crate::model::ContractSection::Static("A".into()),
+                    crate::model::ContractSection::Static("B".into()),
+                ],
+                ..Default::default()
+            }),
+            Point::default(),
+            Some("Contract"),
+        );
+        let mut app = app_for_test(workflow);
+        let _ = update(
+            &mut app,
+            Message::SetContractSectionText(id, 0, "A edited".into()),
+        );
+        let _ = update(&mut app, Message::MoveContractSectionDown(id, 0));
+        let _ = update(
+            &mut app,
+            Message::AddContractSection(
+                id,
+                crate::model::ContractSection::Skill(PathBuf::from("skill.md")),
+            ),
+        );
+        let _ = update(&mut app, Message::SetContractSkill(id, 2, "other.md".into()));
+        let _ = update(
+            &mut app,
+            Message::AddContractSection(id, crate::model::ContractSection::Input),
+        );
+        let _ = update(&mut app, Message::MoveContractSectionUp(id, 3));
+        let _ = update(&mut app, Message::RemoveContractSection(id, 1));
+        let _ = update(
+            &mut app,
+            Message::SetContractPlanReview(id, ReviewMode::Required),
+        );
+        let _ = update(
+            &mut app,
+            Message::SetContractDiffReview(id, ReviewMode::Required),
+        );
+        let _ = update(
+            &mut app,
+            Message::SetContractReviewer(id, crate::model::ReviewerKind::AgentThenHuman),
+        );
+        let _ = update(
+            &mut app,
+            Message::SetContractReviewerAgent(id, "reviewer".into()),
+        );
+
+        let NodeKind::Contract(contract) = &app.active_tab().workflow.nodes[&id].kind else {
+            panic!("Contract node changed kind");
+        };
+        assert_eq!(contract.sections.len(), 3);
+        assert_eq!(contract.reviews.plan, ReviewMode::Required);
+        assert_eq!(contract.reviews.diff, ReviewMode::Required);
+        assert_eq!(
+            contract.reviews.reviewer,
+            crate::model::ReviewerKind::AgentThenHuman
+        );
+        assert_eq!(contract.reviews.reviewer_agent_id.as_deref(), Some("reviewer"));
+        assert_eq!(app.active_tab().contract_contents.len(), 3);
+        for (index, section) in contract.sections.iter().enumerate() {
+            assert_eq!(
+                app.active_tab().contract_contents[&(id, index)].text(),
+                contract_section_text(section)
+            );
+        }
+        let _ = ui::view(&app);
+    }
+
+    #[test]
     fn failed_open_does_not_replace_current_workflow() {
         let workflow = Workflow::default();
         let mut app = app_for_test(workflow.clone());
@@ -8609,6 +9127,8 @@ mod tests {
         assert_eq!(app.page, AppPage::Design);
         assert!(store.list_runs().unwrap().is_empty());
         assert!(app.active_tab().errors.len() > field_errors.len());
+        let _ = update(&mut app, Message::CanvasSelectNode(http));
+        assert!(app.field_error(http, "url").is_some());
         app.active_tab_mut().selected_node = Some(http);
         let _ = update(&mut app, Message::ReviewFirstIssue);
         assert_eq!(app.active_tab().selected_node, Some(container));
@@ -10825,6 +11345,9 @@ mod tests {
                 content: crate::review::ReviewContent::Plan { text: "p".into() },
                 status,
                 overall_note: String::new(),
+                reviewer: crate::model::ReviewerKind::Human,
+                reviewer_agent_id: None,
+                agent_review: None,
                 threads: Vec::new(),
                 comments: Vec::new(),
             }
@@ -11247,6 +11770,9 @@ mod tests {
             },
             status: crate::review::ReviewStatus::Pending,
             overall_note: String::new(),
+            reviewer: crate::model::ReviewerKind::Human,
+            reviewer_agent_id: None,
+            agent_review: None,
             threads: Vec::new(),
             comments: Vec::new(),
         }];
@@ -11550,6 +12076,9 @@ mod tests {
             },
             status: crate::review::ReviewStatus::Pending,
             overall_note: String::new(),
+            reviewer: crate::model::ReviewerKind::Human,
+            reviewer_agent_id: None,
+            agent_review: None,
             comments: Vec::new(),
             threads: Vec::new(),
         };
@@ -11684,6 +12213,9 @@ mod tests {
             content,
             status: crate::review::ReviewStatus::Pending,
             overall_note: String::new(),
+            reviewer: crate::model::ReviewerKind::Human,
+            reviewer_agent_id: None,
+            agent_review: None,
             threads: Vec::new(),
             comments: Vec::new(),
         }

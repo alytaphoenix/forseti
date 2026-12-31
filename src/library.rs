@@ -317,6 +317,7 @@ fn validate_blueprint(blueprint: &NodeBlueprint) -> Result<(), String> {
         }
         NodeKind::Decision(_) => crate::decision::validate_kind(&blueprint.kind),
         NodeKind::WebhookTrigger(_) => crate::webhook::validate_kind(&blueprint.kind),
+        NodeKind::Contract(_) => crate::contract::validate_kind(&blueprint.kind),
         kind => crate::stage::validate_kind(kind),
     }
 }
@@ -414,7 +415,19 @@ fn migrate_favorite_ids(file: &mut LibraryFile) {
 }
 
 pub fn builtin_templates() -> Vec<NodeTemplate> {
-    let entries: [(&str, &str, &str, NodeKind); 39] = [
+    let entries: [(&str, &str, &str, NodeKind); 41] = [
+        (
+            "builtin:git",
+            "Git",
+            "Commit or push changes with durable review and recovery state.",
+            NodeKind::Git(crate::model::GitDefinition::default()),
+        ),
+        (
+            "builtin:contract",
+            "Contract",
+            "Compose ordered instructions, skill files, and dynamic input for an agent.",
+            NodeKind::Contract(crate::model::ContractDefinition::default()),
+        ),
         (
             "builtin:chat",
             "Chat",
@@ -751,6 +764,17 @@ mod tests {
             assert_eq!(template.blueprint.kind.template_category(), category);
             assert!(!template.description.is_empty());
         }
+    }
+
+    #[test]
+    fn contract_builtin_is_in_the_agent_category() {
+        let catalog = builtin_templates();
+        let template = catalog
+            .iter()
+            .find(|template| template.id.as_str() == "builtin:contract")
+            .expect("Contract builtin");
+        assert_eq!(template.blueprint.kind.template_category(), "Agent");
+        assert!(!template.description.is_empty());
     }
 
     #[test]

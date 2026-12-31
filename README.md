@@ -16,6 +16,9 @@ Forseti governs tool side effects routed through its broker. It does not contain
 - Nested delegation with task budgets and depth limits.
 - Interactive task chat while an agent is active.
 - Versioned plan and git-diff review with line/file anchors; feedback returns to the same agent.
+- Contract blocks combining ordered static text, skill files, and dynamic input into agent instructions.
+- Human, agent, and agent → human review chains with durable verdicts.
+- Explicit Git Commit, Git Push, and GitHub PR stages with approved-diff binding and recovery.
 - Policy rules with `Allow`, `RequireApproval`, and `Deny`, plus call and task limits.
 - Human gates and tool approval consoles with exact arguments and matched rules.
 - Durable audit history for chat, review, delegation, approvals, execution, and completion.
@@ -47,8 +50,24 @@ Forseti governs tool side effects routed through its broker. It does not contain
   sidebar outline, the Output tabs and the run order all follow the sections. Deleting a
   frame keeps its blocks.
 
-Workflow files are version 4. Versions 1–3 open unchanged; a legacy `In From Agent` or
-`Out to Agent` block becomes a `Start` or `End` and is written back in v4 on save.
+Workflow files are version 5. Versions 1–4 open; version 4 is migrated to version 5 on
+load, and a legacy `In From Agent` or `Out to Agent` block becomes a `Start` or `End`
+and is written back in v5 on save.
+
+## Contract pipelines and reviewed delivery
+
+A **Contract** combines ordered **Static**, **Skill**, and **Input** sections into the
+target agent's system instructions. Skill paths are resolved when the run is built;
+saved workflows retain their paths. A Contract connects to one Agent or Agent Group and
+can require **Plan before work**, **Review before push**, or both. Reviews can be assigned
+to **Human**, **Agent**, or **Agent → Human**; agent verdicts and human approval are
+durable across run restarts.
+
+Delivery is explicit: **Agent/Group → Git Commit → Git Push → GitHub PR**. Commit binds
+the current raw diff to every required approved review. Push requires the completed commit
+for the same HEAD and review set; PR Create requires the completed push for the same HEAD,
+branch, and review set. Started delivery operations are persisted so recovery can reconcile
+an existing commit, push, or PR without blindly repeating a side effect.
 
 ## Screenshots
 
@@ -121,11 +140,16 @@ The broker exposes the agent's snapshotted tools plus:
 - `forseti_fail`
 - `forseti_submit_plan`
 - `forseti_submit_diff`
+- `forseti_resolve_review`
 - `forseti_delegate`
 - `forseti_start_tasks`
 - `forseti_collect_tasks`
 
 Ordinary tool calls use `{ "task_id": "<uuid>", "arguments": { ... } }`. Denied, disconnected, deferred, review-frozen, rejected, interrupted, and unknown calls return MCP tool errors, never fabricated success.
+
+Assigned agent reviewers discover pending requests through `forseti_current_tasks` and
+resolve them with `forseti_resolve_review`; human approval controls are exposed only when
+a review is waiting for a human.
 
 In orchestrator workflows, `forseti_orchestrator_workers`, `forseti_delegate`, `forseti_start_tasks`, and `forseti_collect_tasks` are coordinator-only. Non-coordinators receive `only the orchestrator may control delegation`; workers retain `forseti_current_tasks`, completion/failure, review, and ordinary brokered tool access.
 
@@ -162,6 +186,8 @@ The test suite covers workflow migration, policy precedence, broker denial witho
 Key modules:
 
 - `src/model.rs` — versioned workflow, sections, policy, groups, and review settings
+- `src/contract.rs` — deterministic Contract rendering and skill resolution
+- `src/git.rs` — reviewed Git delivery and durable operation recovery
 - `src/run.rs` — deterministic graph runner and group waits
 - `src/external.rs` — durable external runtime, leases, task/group scheduling
 - `src/broker.rs` — the single production policy/approval/process path

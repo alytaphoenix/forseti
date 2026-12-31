@@ -392,6 +392,9 @@ mod tests {
             },
             status: ReviewStatus::Pending,
             overall_note: String::new(),
+            reviewer: crate::model::ReviewerKind::Human,
+            reviewer_agent_id: None,
+            agent_review: None,
             threads: Vec::new(),
             comments: Vec::new(),
         };

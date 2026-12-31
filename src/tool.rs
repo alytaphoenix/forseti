@@ -21,32 +21,48 @@ pub struct CommandResult {
 }
 
 pub fn validate_tool(tool: &CommandTool) -> Result<(), String> {
+    validate_tool_with_field(tool).map_err(|(_, message)| message)
+}
+
+pub fn validate_tool_with_field(tool: &CommandTool) -> Result<(), (&'static str, String)> {
     let name_pattern = regex::Regex::new(r"^[A-Za-z0-9_-]{1,64}$").expect("tool name pattern");
     if !name_pattern.is_match(&tool.name) {
-        return Err("tool name must match ^[A-Za-z0-9_-]{1,64}$".into());
+        return Err((
+            "name",
+            "tool name must match ^[A-Za-z0-9_-]{1,64}$".into(),
+        ));
     }
     if tool.description.trim().is_empty() {
-        return Err("tool description must not be empty".into());
+        return Err(("description", "tool description must not be empty".into()));
     }
     if tool.program.trim().is_empty() {
-        return Err("tool program must not be empty".into());
+        return Err(("program", "tool program must not be empty".into()));
     }
     if tool.timeout_secs == 0 || tool.timeout_secs > 300 {
-        return Err("tool timeout must be between 1 and 300 seconds".into());
+        return Err((
+            "timeout",
+            "tool timeout must be between 1 and 300 seconds".into(),
+        ));
     }
     if !tool.parameters.is_object() {
-        return Err("tool parameter schema must be a JSON object".into());
+        return Err((
+            "schema",
+            "tool parameter schema must be a JSON object".into(),
+        ));
     }
     jsonschema::validator_for(&tool.parameters)
-        .map_err(|error| format!("invalid JSON Schema: {error}"))?;
+        .map_err(|error| ("schema", format!("invalid JSON Schema: {error}")))?;
     if let Some(working_dir) = &tool.working_dir {
         if working_dir.as_os_str().is_empty() {
-            return Err("tool working directory must not be empty".into());
+            return Err(("working_dir", "tool working directory must not be empty".into()));
         }
         if !working_dir.is_dir() {
-            return Err(format!(
-                "tool working directory does not exist: {}",
-                working_dir.display()
+            return Err((
+                "working_dir",
+                format!(
+                    "tool working directory does not exist: {}",
+                    working_dir.display()
+                ),
             ));
         }
     }

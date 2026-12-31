@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-pub const WORKFLOW_FORMAT_VERSION: u32 = 4;
+pub const WORKFLOW_FORMAT_VERSION: u32 = 5;
 
 /// Node footprint on the canvas, shared by the renderer and by geometric section
 /// membership so both agree on where a block sits.
@@ -230,9 +230,63 @@ pub enum ReviewMode {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerKind {
+    Agent,
+    #[default]
+    Human,
+    AgentThenHuman,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRequirements {
     pub plan: ReviewMode,
     pub diff: ReviewMode,
+    #[serde(default)]
+    pub reviewer: ReviewerKind,
+    #[serde(default)]
+    pub reviewer_agent_id: Option<String>,
+}
+
+impl ReviewRequirements {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.plan == ReviewMode::Off && self.diff == ReviewMode::Off {
+            return Ok(());
+        }
+        match self.reviewer {
+            ReviewerKind::Human => Ok(()),
+            ReviewerKind::Agent | ReviewerKind::AgentThenHuman
+                if self.reviewer_agent_id.as_deref().is_none_or(|id| id.trim().is_empty()) =>
+            {
+                Err("agent review requires a nonblank reviewer agent id".into())
+            }
+            ReviewerKind::Agent | ReviewerKind::AgentThenHuman => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type", content = "value")]
+pub enum ContractSection {
+    Static(String),
+    Skill(PathBuf),
+    Input,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ContractDefinition {
+    pub sections: Vec<ContractSection>,
+    pub reviews: ReviewRequirements,
+}
+
+impl Default for ContractDefinition {
+    fn default() -> Self {
+        Self {
+            sections: vec![ContractSection::Static(String::new())],
+            reviews: ReviewRequirements::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -965,6 +1019,8 @@ impl GithubPrAction {
 pub struct GithubPrDefinition {
     pub action: GithubPrAction,
     pub gh_path: String,
+    #[serde(default = "default_github_git_path")]
+    pub git_path: String,
     pub repo: String,
     pub reference: String,
     pub title: String,
@@ -976,11 +1032,16 @@ pub struct GithubPrDefinition {
     pub timeout_secs: u64,
 }
 
+fn default_github_git_path() -> String {
+    "git".to_owned()
+}
+
 impl Default for GithubPrDefinition {
     fn default() -> Self {
         Self {
             action: GithubPrAction::Create,
             gh_path: "gh".to_owned(),
+            git_path: default_github_git_path(),
             repo: String::new(),
             reference: String::new(),
             title: String::new(),
@@ -988,6 +1049,49 @@ impl Default for GithubPrDefinition {
             head: String::new(),
             draft: false,
             body: String::new(),
+            working_dir: None,
+            timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitAction {
+    #[default]
+    Commit,
+    Push,
+}
+
+impl GitAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Commit => "Commit",
+            Self::Push => "Push",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GitDefinition {
+    pub action: GitAction,
+    pub git_path: String,
+    pub message: String,
+    pub remote: String,
+    pub branch: String,
+    pub working_dir: Option<PathBuf>,
+    pub timeout_secs: u64,
+}
+
+impl Default for GitDefinition {
+    fn default() -> Self {
+        Self {
+            action: GitAction::Commit,
+            git_path: "git".to_owned(),
+            message: String::new(),
+            remote: "origin".to_owned(),
+            branch: String::new(),
             working_dir: None,
             timeout_secs: 30,
         }
@@ -1300,6 +1404,8 @@ pub enum NodeKind {
     },
     ImageOutput,
     MediaOutput,
+    Contract(ContractDefinition),
+    Git(GitDefinition),
 }
 
 impl NodeKind {
@@ -1364,6 +1470,8 @@ impl NodeKind {
             },
             "github-pr" => Self::GithubPr(GithubPrDefinition::default()),
             "jira-issue" => Self::JiraIssue(JiraIssueDefinition::default()),
+            "contract" => Self::Contract(ContractDefinition::default()),
+            "git" => Self::Git(GitDefinition::default()),
             _ => Self::Chat {
                 text: String::new(),
             },
@@ -1382,6 +1490,7 @@ impl NodeKind {
             | Self::WebhookTrigger(_)
             | Self::Env { .. } => &[],
             Self::Agent(_) | Self::AgentGroup(_) => &AGENT_INPUTS,
+            Self::Contract(_) | Self::Git(_) => &TEXT_INPUTS,
             Self::CodeStage(_)
             | Self::Container(_)
             | Self::FileRead { .. }
@@ -1412,7 +1521,7 @@ impl NodeKind {
             Self::WebhookTrigger(_) => &TEXT_OUTPUTS,
             Self::Image { .. } => &IMAGE_OUTPUTS,
             Self::Media { .. } => &FILE_OUTPUTS,
-            Self::Agent(_) | Self::AgentGroup(_) => &TEXT_OUTPUTS,
+            Self::Agent(_) | Self::AgentGroup(_) | Self::Contract(_) | Self::Git(_) => &TEXT_OUTPUTS,
             Self::Tool(_) | Self::WorkflowTool(_) => &TOOL_OUTPUTS,
             Self::Logic { .. } => &BOOLEAN_OUTPUTS,
             Self::Conditional { .. } => &CONDITIONAL_OUTPUTS,
@@ -1480,12 +1589,14 @@ impl NodeKind {
             self,
             Self::CodeStage(_)
                 | Self::Container(_)
+                | Self::Contract(_)
                 | Self::FileRead { .. }
                 | Self::FileCheck { .. }
                 | Self::HttpRequest(_)
                 | Self::RestOutput(_)
                 | Self::GithubPr(_)
                 | Self::JiraIssue(_)
+                | Self::Git(_)
         )
     }
 
@@ -1503,6 +1614,11 @@ impl NodeKind {
             Self::Image { .. } => "Image",
             Self::Scope { .. } => "Scope",
             Self::Media { .. } => "Media",
+            Self::Contract(_) => "Contract",
+            Self::Git(definition) => match definition.action {
+                GitAction::Commit => "Git Commit",
+                GitAction::Push => "Git Push",
+            },
             Self::Agent(_) => "Switchyard Auto Agent",
             Self::AgentGroup(_) => "Agent Group",
             Self::Tool(_) => "Command Tool",
@@ -1549,6 +1665,8 @@ impl NodeKind {
             Self::Image { .. } => "Image",
             Self::Scope { .. } => "Scope",
             Self::Media { .. } => "Media",
+            Self::Contract(_) => "Contract",
+            Self::Git(_) => "Git",
             Self::Agent(_) => "Agent",
             Self::AgentGroup(_) => "Agent Group",
             Self::Tool(_) => "Tool",
@@ -1584,7 +1702,8 @@ impl NodeKind {
             | Self::Media { .. }
             | Self::Env { .. }
             | Self::FileRead { .. } => "Input",
-            Self::Agent(_) | Self::AgentGroup(_) => "Agent",
+            Self::Agent(_) | Self::AgentGroup(_) | Self::Contract(_) => "Agent",
+            Self::Git(_) => "Pipeline",
             Self::Tool(_) | Self::WorkflowTool(_) => "Tool",
             Self::WebhookTrigger(_) => "Triggers",
             Self::CodeStage(_)
@@ -2330,6 +2449,33 @@ impl Workflow {
         true
     }
 
+    /// The first incoming Contract data edge, matching runner policy selection.
+    pub fn incoming_contract(&self, id: NodeId) -> Option<NodeId> {
+        self.edges
+            .iter()
+            .find(|edge| {
+                edge.to == id
+                    && edge.to_port == PortId::In
+                    && self.workflow_node_is_contract(edge.from)
+            })
+            .map(|edge| edge.from)
+    }
+
+    fn workflow_node_is_contract(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(&id)
+            .is_some_and(|node| matches!(node.kind, NodeKind::Contract(_)))
+    }
+
+    pub fn contract_reviews(&self, id: NodeId) -> Option<ReviewRequirements> {
+        let contract_id = self.incoming_contract(id)?;
+        let node = self.nodes.get(&contract_id)?;
+        let NodeKind::Contract(definition) = &node.kind else {
+            return None;
+        };
+        Some(definition.reviews.clone())
+    }
+
     pub fn incident_edges(&self, id: NodeId) -> Vec<(Edge, &'static str)> {
         self.edges
             .iter()
@@ -2594,6 +2740,7 @@ impl Workflow {
         self.validate_orchestrator()?;
         self.validate_notifications()?;
         self.validate_dock_sessions()?;
+        self.validate_contracts()?;
         if let Some(node) = self.nodes.values().find(
             |node| matches!(&node.kind, NodeKind::AgentGroup(group) if group.members.is_empty()),
         ) {
@@ -2603,6 +2750,103 @@ impl Workflow {
             )));
         }
         self.topological_order()?;
+        Ok(())
+    }
+
+    fn validate_contracts(&self) -> Result<(), WorkflowError> {
+        for node in self.nodes.values() {
+            let NodeKind::Contract(definition) = &node.kind else {
+                continue;
+            };
+            definition
+                .reviews
+                .validate()
+                .map_err(|error| WorkflowError::invalid(format!("{}: {error}", node.title)))?;
+            let input_count = definition
+                .sections
+                .iter()
+                .filter(|section| matches!(section, ContractSection::Input))
+                .count();
+            if input_count > 1 {
+                return Err(WorkflowError::invalid(format!(
+                    "{}: a Contract allows at most one Input section",
+                    node.title
+                )));
+            }
+            let incoming = self
+                .edges
+                .iter()
+                .filter(|edge| edge.to == node.id && edge.to_port == PortId::In)
+                .count();
+            if input_count == 1 && incoming == 0 {
+                return Err(WorkflowError::invalid(format!(
+                    "{}: Contract Input requires an incoming text edge",
+                    node.title
+                )));
+            }
+            if input_count == 0 && incoming != 0 {
+                return Err(WorkflowError::invalid(format!(
+                    "{}: Contract without Input cannot receive text edges",
+                    node.title
+                )));
+            }
+            let outgoing = self
+                .edges
+                .iter()
+                .filter(|edge| edge.from == node.id)
+                .collect::<Vec<_>>();
+            if outgoing.len() != 1 {
+                return Err(WorkflowError::invalid(format!(
+                    "{}: Contract requires exactly one outgoing edge",
+                    node.title
+                )));
+            }
+            for edge in outgoing {
+                let target = self.nodes.get(&edge.to).ok_or_else(|| {
+                    WorkflowError::invalid("Contract edge references an unknown target")
+                })?;
+                if edge.to_port != PortId::In
+                    || !matches!(target.kind, NodeKind::Agent(_) | NodeKind::AgentGroup(_))
+                {
+                    return Err(WorkflowError::invalid(format!(
+                        "{}: Contract must connect to an Agent or Agent Group input",
+                        node.title
+                    )));
+                }
+                if let NodeKind::Agent(agent) = &target.kind {
+                    if agent.mode == AgentMode::Embedded
+                        && (definition.reviews.plan != ReviewMode::Off
+                            || definition.reviews.diff != ReviewMode::Off)
+                    {
+                        return Err(WorkflowError::invalid(format!(
+                            "{}: Contract reviews require a non-embedded target agent",
+                            node.title
+                        )));
+                    }
+                }
+            }
+        }
+        for node in self.nodes.values() {
+            if !matches!(node.kind, NodeKind::Agent(_) | NodeKind::AgentGroup(_)) {
+                continue;
+            }
+            let contracts = self
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.to == node.id
+                        && self.nodes.get(&edge.from).is_some_and(|source| {
+                            matches!(source.kind, NodeKind::Contract(_))
+                        })
+                })
+                .count();
+            if contracts > 1 {
+                return Err(WorkflowError::invalid(format!(
+                    "{}: Agent or Agent Group accepts at most one incoming Contract",
+                    node.title
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -2833,13 +3077,18 @@ impl Workflow {
                 }
                 if agent.mode == AgentMode::Embedded
                     && (agent.start != StartPolicy::Immediate
-                        || agent.reviews != ReviewRequirements::default())
+                        || agent.reviews.plan != ReviewMode::Off
+                        || agent.reviews.diff != ReviewMode::Off)
                 {
                     return Err(WorkflowError::invalid(format!(
                         "{}: embedded agents require immediate start and review off",
                         node.title
                     )));
                 }
+                agent
+                    .reviews
+                    .validate()
+                    .map_err(|error| WorkflowError::invalid(format!("{}: {error}", node.title)))?;
 
                 if let Some(acp) = &agent.acp {
                     if agent.mode != AgentMode::Embedded {
@@ -2883,6 +3132,10 @@ impl Workflow {
                 }
             }
             if let NodeKind::AgentGroup(group) = &node.kind {
+                group
+                    .reviews
+                    .validate()
+                    .map_err(|error| WorkflowError::invalid(format!("{}: {error}", node.title)))?;
                 for member in &group.members {
                     if !identifier.is_match(&member.agent_id) {
                         return Err(WorkflowError::invalid(format!(
@@ -4087,6 +4340,87 @@ mod tests {
                 .expect_err("connected worker")
                 .to_string()
                 .contains("orchestrator workers must be disconnected from data edges")
+        );
+    }
+
+    #[test]
+    fn contract_graph_invariants_are_enforced() {
+        let mut valid = Workflow::default();
+        let contract = valid.add_node(
+            NodeKind::Contract(ContractDefinition {
+                sections: vec![
+                    ContractSection::Static("instructions".into()),
+                    ContractSection::Skill("SKILL.md".into()),
+                ],
+                ..ContractDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        let agent = valid.add_node(
+            NodeKind::Agent(AgentDefinition::default()),
+            Point { x: 200.0, y: 0.0 },
+            None,
+        );
+        valid
+            .connect(contract, PortId::Out, agent, PortId::In)
+            .expect("Contract to Agent");
+        valid.validate().expect("valid Contract graph");
+
+        let mut missing_input = valid.clone();
+        missing_input.edges.clear();
+        if let Some(node) = missing_input.nodes.get_mut(&contract) {
+            node.kind = NodeKind::Contract(ContractDefinition {
+                sections: vec![ContractSection::Input],
+                ..ContractDefinition::default()
+            });
+        }
+        assert!(
+            missing_input
+                .validate()
+                .expect_err("Input section without incoming text")
+                .to_string()
+                .contains("incoming text edge")
+        );
+
+        let mut multiple_outgoing = valid.clone();
+        let output = multiple_outgoing.add_node(
+            NodeKind::TextOutput,
+            Point { x: 200.0, y: 160.0 },
+            None,
+        );
+        multiple_outgoing
+            .connect(contract, PortId::Out, output, PortId::In)
+            .expect("second Contract output");
+        assert!(
+            multiple_outgoing
+                .validate()
+                .expect_err("multiple Contract outputs")
+                .to_string()
+                .contains("exactly one outgoing edge")
+        );
+
+        let mut static_with_input = valid.clone();
+        if let Some(node) = static_with_input.nodes.get_mut(&contract) {
+            node.kind = NodeKind::Contract(ContractDefinition {
+                sections: vec![ContractSection::Static("instructions".into())],
+                ..ContractDefinition::default()
+            });
+        }
+        let source = static_with_input.add_node(
+            NodeKind::Chat { text: "hello".into() },
+            Point { x: -200.0, y: 0.0 },
+            None,
+        );
+        static_with_input
+            .connect(source, PortId::Out, contract, PortId::In)
+            .expect("invalid static Contract input");
+        assert!(
+            static_with_input
+                .validate()
+                .expect_err("static Contract with input")
+                .to_string()
+                .contains("without Input")
         );
     }
 

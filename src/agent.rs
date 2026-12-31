@@ -56,29 +56,7 @@ pub fn resolve_skills(workflow: &mut Workflow, run_working_dir: &Path) -> Result
         }
         let mut total_skill_bytes = 0_usize;
         for path in &definition.skills {
-            let resolved = skill_file(path, run_working_dir);
-            let metadata = std::fs::metadata(&resolved)
-                .map_err(|error| format!("could not read skill {}: {error}", path.display()))?;
-            if !metadata.is_file() {
-                return Err(format!("skill {} is not a regular file", path.display()));
-            }
-            let file = std::fs::File::open(&resolved)
-                .map_err(|error| format!("could not read skill {}: {error}", path.display()))?;
-            let mut contents = Vec::new();
-            file.take((MAX_SKILL_BYTES + 1) as u64)
-                .read_to_end(&mut contents)
-                .map_err(|error| format!("could not read skill {}: {error}", path.display()))?;
-            if contents.len() > MAX_SKILL_BYTES {
-                return Err(format!(
-                    "skill {} exceeds {MAX_SKILL_BYTES} bytes",
-                    path.display()
-                ));
-            }
-            let text = String::from_utf8(contents)
-                .map_err(|_| format!("skill {} is not UTF-8", path.display()))?;
-            if text.trim().is_empty() {
-                return Err(format!("skill {} is empty", path.display()));
-            }
+            let text = load_skill(path, run_working_dir)?;
             total_skill_bytes = total_skill_bytes.saturating_add(text.len());
             if total_skill_bytes > MAX_TOTAL_SKILL_BYTES {
                 return Err(format!("skills exceed {MAX_TOTAL_SKILL_BYTES} total bytes"));
@@ -87,7 +65,36 @@ pub fn resolve_skills(workflow: &mut Workflow, run_working_dir: &Path) -> Result
         }
         definition.system_prompt = sections.join("\n\n");
     }
-    Ok(())
+    crate::contract::resolve_skills(workflow, run_working_dir)
+}
+
+/// Load one skill using the same path, UTF-8, size, and file-type rules for
+/// Agent and Contract sections.
+pub(crate) fn load_skill(path: &Path, run_working_dir: &Path) -> Result<String, String> {
+    let resolved = skill_file(path, run_working_dir);
+    let metadata = std::fs::metadata(&resolved)
+        .map_err(|error| format!("could not read skill {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("skill {} is not a regular file", path.display()));
+    }
+    let file = std::fs::File::open(&resolved)
+        .map_err(|error| format!("could not read skill {}: {error}", path.display()))?;
+    let mut contents = Vec::new();
+    file.take((MAX_SKILL_BYTES + 1) as u64)
+        .read_to_end(&mut contents)
+        .map_err(|error| format!("could not read skill {}: {error}", path.display()))?;
+    if contents.len() > MAX_SKILL_BYTES {
+        return Err(format!(
+            "skill {} exceeds {MAX_SKILL_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(contents)
+        .map_err(|_| format!("skill {} is not UTF-8", path.display()))?;
+    if text.trim().is_empty() {
+        return Err(format!("skill {} is empty", path.display()));
+    }
+    Ok(text)
 }
 
 /// A directory means `<dir>/SKILL.md`; a file is read as-is.

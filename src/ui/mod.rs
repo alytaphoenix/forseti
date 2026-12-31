@@ -584,7 +584,7 @@ fn modal_panel<'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let mut dialog = column![].spacing(style::SPACE_MD).width(Length::Shrink);
-    if !app.active_tab().errors.is_empty() || !app.active_tab().field_errors.is_empty() {
+    if !app.active_tab().errors.is_empty() {
         dialog = dialog.push(error_summary(app));
     }
     dialog = dialog.push(content.into());
@@ -604,7 +604,7 @@ pub fn large_dialog<'a>(
     width: f32,
 ) -> Element<'a, Message> {
     let mut body = column![].spacing(style::SPACE_MD).width(Length::Fill);
-    if !app.active_tab().errors.is_empty() || !app.active_tab().field_errors.is_empty() {
+    if !app.active_tab().errors.is_empty() {
         body = body.push(error_summary(app));
     }
     body = body.push(content.into());

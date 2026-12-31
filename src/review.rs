@@ -6,7 +6,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    model::{ReviewMode, ReviewRequirements, TaskId},
+    model::{ReviewMode, ReviewRequirements, ReviewerKind, TaskId},
     store::{RunRecord, Store, StoreError},
     task::{MessageAuthor, TaskMessage, TaskRecord, TaskStage, now_ms},
 };
@@ -155,6 +155,14 @@ pub enum ReviewContent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReview {
+    pub agent_id: String,
+    pub approved: bool,
+    pub note: String,
+    pub resolved_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRecord {
     pub format_version: u32,
     pub revision: u64,
@@ -165,6 +173,12 @@ pub struct ReviewRecord {
     pub content: ReviewContent,
     pub status: ReviewStatus,
     pub overall_note: String,
+    #[serde(default)]
+    pub reviewer: ReviewerKind,
+    #[serde(default)]
+    pub reviewer_agent_id: Option<String>,
+    #[serde(default)]
+    pub agent_review: Option<AgentReview>,
     /// Legacy v1 flat comments, retained so old records still decode; folded
     /// into `threads` by `migrate_legacy_comments` on load.
     #[serde(default)]
@@ -222,6 +236,13 @@ impl ReviewRecord {
             .iter()
             .filter(|thread| thread.is_unresolved())
             .collect()
+    }
+
+    pub fn waiting_for_human(&self) -> bool {
+        self.status == ReviewStatus::Pending
+            && (self.reviewer == ReviewerKind::Human
+                || (self.reviewer == ReviewerKind::AgentThenHuman
+                    && self.agent_review.as_ref().is_some_and(|review| review.approved)))
     }
 }
 
@@ -363,6 +384,9 @@ pub fn submit_plan(store: &Store, task_id: TaskId, plan: &str) -> Result<ReviewR
             ReviewStatus::Approved
         },
         overall_note: String::new(),
+        reviewer: task.reviews.reviewer,
+        reviewer_agent_id: task.reviews.reviewer_agent_id.clone(),
+        agent_review: None,
         comments: Vec::new(),
         threads,
     };
@@ -425,6 +449,9 @@ pub fn submit_diff(
             ReviewStatus::Approved
         },
         overall_note: String::new(),
+        reviewer: task_record.reviews.reviewer,
+        reviewer_agent_id: task_record.reviews.reviewer_agent_id.clone(),
+        agent_review: None,
         comments: Vec::new(),
         threads,
     };
@@ -668,6 +695,20 @@ pub fn resolve(
     note: &str,
 ) -> Result<ReviewResolution, StoreError> {
     let review = store.load_review(review_id)?;
+    if !review.waiting_for_human() {
+        return Err(StoreError::Invalid("review is waiting for agent review".into()));
+    }
+    resolve_final(store, task_id, review_id, approved, note)
+}
+
+fn resolve_final(
+    store: &Store,
+    task_id: TaskId,
+    review_id: ReviewId,
+    approved: bool,
+    note: &str,
+) -> Result<ReviewResolution, StoreError> {
+    let review = store.load_review(review_id)?;
     let task = store.load_task(task_id)?;
     if review.task_id != task_id || review.status != ReviewStatus::Pending {
         return Err(StoreError::Conflict);
@@ -763,6 +804,73 @@ pub fn resolve(
     } else {
         ReviewResolution::Active
     })
+}
+
+pub fn resolve_agent(
+    store: &Store,
+    task_id: TaskId,
+    review_id: ReviewId,
+    agent_id: &str,
+    approved: bool,
+    note: &str,
+) -> Result<ReviewResolution, StoreError> {
+    let review = store.load_review(review_id)?;
+    let task = store.load_task(task_id)?;
+    if review.task_id != task_id || review.status != ReviewStatus::Pending {
+        return Err(StoreError::Conflict);
+    }
+    let current = match review.kind {
+        ReviewKind::Plan => task.current_plan,
+        ReviewKind::Diff => task.current_diff,
+    };
+    if current != Some(review_id) {
+        return Err(StoreError::Invalid(
+            "cannot decide a superseded review version".into(),
+        ));
+    }
+    if review.reviewer == ReviewerKind::Human
+        || review.reviewer_agent_id.as_deref() != Some(agent_id)
+        || review.agent_review.is_some()
+    {
+        return Err(StoreError::Conflict);
+    }
+    if approved && !review.unresolved_threads().is_empty() {
+        return Err(StoreError::Invalid(format!(
+            "approve blocked: {} unresolved thread(s); resolve or re-anchor them first",
+            review.unresolved_threads().len()
+        )));
+    }
+    if !approved && note.trim().is_empty() {
+        return Err(StoreError::Invalid(
+            "request changes requires a non-empty note".into(),
+        ));
+    }
+    let verdict = AgentReview {
+        agent_id: agent_id.to_owned(),
+        approved,
+        note: note.trim().to_owned(),
+        resolved_at_ms: now_ms(),
+    };
+    if approved && review.reviewer == ReviewerKind::AgentThenHuman {
+        store.update_review(review_id, review.revision, |review| {
+            review.agent_review = Some(verdict);
+            Ok(())
+        })?;
+        store.record_event(
+            task.run_id,
+            Some(task_id),
+            Some(agent_id.to_owned()),
+            None,
+            "agent_review_approved",
+            format!("{:?} v{}", review.kind, review.version),
+        )?;
+        return Ok(ReviewResolution::Waiting);
+    }
+    store.update_review(review_id, review.revision, |review| {
+        review.agent_review = Some(verdict);
+        Ok(())
+    })?;
+    resolve_final(store, task_id, review_id, approved, note)
 }
 
 fn ensure_open(task: &TaskRecord) -> Result<(), StoreError> {
@@ -1101,6 +1209,9 @@ mod tests {
             },
             status: ReviewStatus::Pending,
             overall_note: String::new(),
+            reviewer: ReviewerKind::Human,
+            reviewer_agent_id: None,
+            agent_review: None,
             comments: Vec::new(),
             threads: Vec::new(),
         };
@@ -1143,6 +1254,7 @@ mod tests {
                     ReviewMode::Off
                 },
                 diff: ReviewMode::Off,
+                ..ReviewRequirements::default()
             },
         );
         let task_id = task.id;
@@ -1164,6 +1276,9 @@ mod tests {
             },
             status: ReviewStatus::Pending,
             overall_note: String::new(),
+            reviewer: ReviewerKind::Human,
+            reviewer_agent_id: None,
+            agent_review: None,
             comments: vec![ReviewComment {
                 id: uuid::Uuid::new_v4(),
                 anchor: ReviewAnchor::PlanLine { line: 2 },

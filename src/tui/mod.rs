@@ -617,6 +617,16 @@ impl TuiState {
                         driver,
                     );
                 }
+                Some(RowAction::Contract { node_id, section }) if row.enabled => {
+                    self.apply_message(
+                        Message::ContractEdited(
+                            node_id,
+                            section,
+                            EditorAction::Edit(Edit::Paste(Arc::new(text.to_owned()))),
+                        ),
+                        driver,
+                    );
+                }
                 _ => {}
             }
         }
@@ -750,7 +760,12 @@ impl TuiState {
             if row.enabled {
                 match &row.action {
                     Some(RowAction::Chat { node_id }) => {
-                        if self.handle_chat_key(*node_id, code, key.modifiers, driver) {
+                        if self.handle_editor_key(*node_id, None, code, key.modifiers, driver) {
+                            return;
+                        }
+                    }
+                    Some(RowAction::Contract { node_id, section }) => {
+                        if self.handle_editor_key(*node_id, Some(*section), code, key.modifiers, driver) {
                             return;
                         }
                     }
@@ -979,7 +994,11 @@ impl TuiState {
                 let in_text = model.rows_by_key.get(&self.focus).is_some_and(|row| {
                     matches!(
                         row.action,
-                        Some(RowAction::Text { .. } | RowAction::Chat { .. })
+                        Some(
+                            RowAction::Text { .. }
+                            | RowAction::Chat { .. }
+                            | RowAction::Contract { .. },
+                        )
                     )
                 });
                 if !in_text {
@@ -1197,9 +1216,10 @@ impl TuiState {
         false
     }
 
-    fn handle_chat_key(
+    fn handle_editor_key(
         &mut self,
         node_id: NodeId,
+        section: Option<usize>,
         code: KeyCode,
         modifiers: KeyModifiers,
         driver: &DriverHandle,
@@ -1213,7 +1233,15 @@ impl TuiState {
         if alt {
             return false;
         }
-        let Some(content) = self.app.active_tab().chat_contents.get(&node_id) else {
+        let content = match section {
+            Some(section) => self
+                .app
+                .active_tab()
+                .contract_contents
+                .get(&(node_id, section)),
+            None => self.app.active_tab().chat_contents.get(&node_id),
+        };
+        let Some(content) = content else {
             return false;
         };
         let action = match code {
@@ -1247,7 +1275,11 @@ impl TuiState {
             _ => None,
         };
         if let Some(action) = action {
-            self.apply_message(Message::ChatEdited(node_id, action), driver);
+            let message = match section {
+                Some(section) => Message::ContractEdited(node_id, section, action),
+                None => Message::ChatEdited(node_id, action),
+            };
+            self.apply_message(message, driver);
             return true;
         }
         false

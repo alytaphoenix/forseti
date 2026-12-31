@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::app::{ActivitySection, AttentionKind, Forseti, Message, ScheduleMode};
-use crate::model::{GroupFlow, StartPolicy};
+use crate::model::{GroupFlow, ReviewerKind, StartPolicy};
 use crate::review::{
     DiffLineKind, DiffSide, ReviewAnchor, ReviewContent, ReviewKind, ReviewStatus,
 };
@@ -346,10 +346,20 @@ fn review_rows(app: &Forseti, rows: &mut Vec<RowSpec>) {
     let submitting = tab.review_submission.is_some();
     let pending =
         selected.status == ReviewStatus::Pending && app.selected_is_owned() && !submitting;
+    let human_pending = selected.waiting_for_human() && app.selected_is_owned() && !submitting;
     let pending_reason = if submitting {
         "review submission in flight"
     } else if selected.status != ReviewStatus::Pending {
         "review is not pending"
+    } else {
+        "run is not owned"
+    };
+    let human_pending_reason = if submitting {
+        "review submission in flight"
+    } else if selected.status != ReviewStatus::Pending {
+        "review is not pending"
+    } else if !selected.waiting_for_human() {
+        "waiting for Agent reviewer"
     } else {
         "run is not owned"
     };
@@ -358,6 +368,29 @@ fn review_rows(app: &Forseti, rows: &mut Vec<RowSpec>) {
         ReviewKind::Plan => "Numbered plan",
         ReviewKind::Diff => "Git diff with old/new anchors",
     }));
+    let reviewer_label = match selected.reviewer {
+        ReviewerKind::Human => "Human".to_owned(),
+        ReviewerKind::Agent => format!(
+            "Agent {}",
+            selected.reviewer_agent_id.as_deref().unwrap_or("(unassigned)")
+        ),
+        ReviewerKind::AgentThenHuman => format!(
+            "Agent {} → Human",
+            selected.reviewer_agent_id.as_deref().unwrap_or("(unassigned)")
+        ),
+    };
+    rows.push(RowSpec::muted(format!("Reviewer: {reviewer_label}")));
+    if let Some(agent_review) = &selected.agent_review {
+        rows.push(RowSpec::note(format!(
+            "Agent verdict: {} · {}",
+            if agent_review.approved {
+                "approved"
+            } else {
+                "changes requested"
+            },
+            agent_review.note
+        )));
+    }
 
     match &selected.content {
         ReviewContent::Plan { text } => {
@@ -484,9 +517,9 @@ fn review_rows(app: &Forseti, rows: &mut Vec<RowSpec>) {
     rows.push(RowSpec::muted(anchor_caption));
 
     let can_comment =
-        pending && tab.review_anchor.is_some() && !tab.comment_draft.trim().is_empty();
-    let comment_reason = if !pending {
-        pending_reason
+        human_pending && tab.review_anchor.is_some() && !tab.comment_draft.trim().is_empty();
+    let comment_reason = if !human_pending {
+        human_pending_reason
     } else if tab.review_anchor.is_none() {
         "select a line first"
     } else {
@@ -518,15 +551,15 @@ fn review_rows(app: &Forseti, rows: &mut Vec<RowSpec>) {
         "rev:approve",
         "Approve",
         Message::ReviewDecision(selected.id, true),
-        pending,
-        pending_reason,
+        human_pending,
+        human_pending_reason,
     ));
     rows.push(RowSpec::button_if(
         "rev:request-changes",
         "Request changes",
         Message::ReviewDecision(selected.id, false),
-        pending,
-        pending_reason,
+        human_pending,
+        human_pending_reason,
     ));
     if let Some(submission) = &tab.review_submission {
         let status = match submission {
@@ -776,13 +809,13 @@ fn delegation_rows(app: &Forseti, rows: &mut Vec<RowSpec>) {
     } else {
         rows.push(RowSpec::toggle(
             "act:del:plan-review",
-            "Require plan review",
+            "Plan before work",
             tab.delegate_plan_review,
             Message::DelegatePlanReview(!tab.delegate_plan_review),
         ));
         rows.push(RowSpec::toggle(
             "act:del:diff-review",
-            "Require diff review",
+            "Review before push",
             tab.delegate_diff_review,
             Message::DelegateDiffReview(!tab.delegate_diff_review),
         ));

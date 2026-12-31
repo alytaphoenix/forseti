@@ -39,6 +39,7 @@ async fn reopening_store_recovers_pending_review_and_graph() {
             reviews: ReviewRequirements {
                 plan: ReviewMode::Required,
                 diff: ReviewMode::Off,
+                ..ReviewRequirements::default()
             },
             ..AgentDefinition::default()
         }),

@@ -73,10 +73,10 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 space().width(Length::Fill),
             ],
             checkbox(form.plan_review)
-                .label("Require coordinator plan review")
+                .label("Plan before work")
                 .on_toggle(Message::OrchestratorPlanReview),
             checkbox(form.diff_review)
-                .label("Require coordinator diff review")
+                .label("Review before push")
                 .on_toggle(Message::OrchestratorDiffReview),
             error,
             row![

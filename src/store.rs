@@ -93,6 +93,8 @@ pub struct RunRecord {
     /// The conversation this run answers, when a human message started it.
     #[serde(default)]
     pub conversation: Option<ConversationId>,
+    #[serde(default)]
+    pub delivery_operations: BTreeMap<NodeId, crate::git::DeliveryOperation>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -369,6 +371,7 @@ impl Store {
             lease_until_ms: 0,
             parent,
             conversation,
+            delivery_operations: BTreeMap::new(),
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -1750,11 +1753,13 @@ mod tests {
             run_id: RunId(uuid::Uuid::new_v4()),
             dispatcher: Arc::new(TestDispatcher),
         };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("runtime.redb")).expect("store");
         loop {
             match runner.next_step(&services) {
                 crate::run::RunStep::Execute(execution) => {
                     let node_id = execution.node_id;
-                    let result = execution.execute().await;
+                    let result = execution.execute(&store).await;
                     runner.complete(node_id, result);
                 }
                 crate::run::RunStep::WaitForHuman(pending) => {

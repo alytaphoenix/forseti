@@ -1,13 +1,14 @@
 use crate::app::{
-    AgentField, BrowseKind, DecisionOptionField, FilePredicateKind, Forseti, GateParameterField,
-    HttpHeaderField, Message, ModelTargetField, ModelTargetMode, PathField, PredicateKind,
-    ScopeLimit, StageField, ToolField,
+    AgentField, BrowseKind, ContractSectionKind, DecisionOptionField, FilePredicateKind, Forseti,
+    GateParameterField, HttpHeaderField, Message, ModelTargetField, ModelTargetMode, PathField,
+    PredicateKind, ScopeLimit, StageField, ToolField,
 };
 use crate::model::{
-    AgentMode, DecisionMode, DecisionProvider, EndTarget, FilePredicate, GithubPrAction, GroupFlow,
+    AgentMode, DecisionMode, DecisionProvider, EndTarget, FilePredicate, GitAction, GithubPrAction, GroupFlow,
     HttpMethod, JiraAction, LogicOperation, MAX_DECISION_OPTIONS, ModelTargetTier,
-    ModelTargetTransport, NodeId, NodeKind, Point, Predicate, Rect, ReviewMode, RouteStrategy,
-    SectionId, SectionStatus, StartInput, StartInputKind, StartPolicy, StartSource, Value,
+    ModelTargetTransport, NodeId, NodeKind, Point, Predicate, Rect, ReviewMode, ReviewRequirements,
+    ReviewerKind, RouteStrategy, SectionId, SectionStatus, StartInput, StartInputKind, StartPolicy,
+    StartSource, Value,
 };
 use crate::run::{NodeStatus, PendingHuman};
 
@@ -50,6 +51,107 @@ fn ch(
 ) -> RowSpec {
     let selected = selected.min(options.len().saturating_sub(1));
     RowSpec::choice(key, label, options, selected, enabled, LOCK_REASON)
+}
+
+fn review_policy(
+    id: NodeId,
+    reviews: &ReviewRequirements,
+    active: bool,
+    managed: bool,
+    contract: bool,
+) -> Vec<RowSpec> {
+    let enabled = !active && !managed;
+    let reason = if managed {
+        "managed by incoming Contract"
+    } else {
+        LOCK_REASON
+    };
+    let plan_mode = if reviews.plan == ReviewMode::Required {
+        ReviewMode::Off
+    } else {
+        ReviewMode::Required
+    };
+    let diff_mode = if reviews.diff == ReviewMode::Required {
+        ReviewMode::Off
+    } else {
+        ReviewMode::Required
+    };
+    let plan_message = if contract {
+        Message::SetContractPlanReview(id, plan_mode)
+    } else {
+        Message::SetPlanReview(id, plan_mode)
+    };
+    let diff_message = if contract {
+        Message::SetContractDiffReview(id, diff_mode)
+    } else {
+        Message::SetDiffReview(id, diff_mode)
+    };
+    let reviewer_message = |reviewer| {
+        if contract {
+            Message::SetContractReviewer(id, reviewer)
+        } else {
+            Message::SetReviewer(id, reviewer)
+        }
+    };
+    let mut rows = vec![RowSpec::note(if managed {
+        "Managed by Contract — configure reviews on the incoming Contract."
+    } else {
+        "Review requirements"
+    })];
+    rows.push(RowSpec::toggle_if(
+        format!("inspector:f:{}:plan_review", id.0),
+        "Plan before work",
+        reviews.plan == ReviewMode::Required,
+        plan_message,
+        enabled,
+        reason,
+    ));
+    rows.push(RowSpec::toggle_if(
+        format!("inspector:f:{}:diff_review", id.0),
+        "Review before push",
+        reviews.diff == ReviewMode::Required,
+        diff_message,
+        enabled,
+        reason,
+    ));
+    rows.push(RowSpec::choice(
+        format!("inspector:f:{}:reviewer", id.0),
+        "Reviewer",
+        vec![
+            ("Human".into(), reviewer_message(ReviewerKind::Human)),
+            ("Agent".into(), reviewer_message(ReviewerKind::Agent)),
+            (
+                "Agent → Human".into(),
+                reviewer_message(ReviewerKind::AgentThenHuman),
+            ),
+        ],
+        match reviews.reviewer {
+            ReviewerKind::Human => 0,
+            ReviewerKind::Agent => 1,
+            ReviewerKind::AgentThenHuman => 2,
+        },
+        enabled,
+        reason,
+    ));
+    if reviews.reviewer != ReviewerKind::Human {
+        rows.push(
+            RowSpec::text_input(
+                format!("inspector:f:{}:reviewer_agent", id.0),
+                "Reviewer agent ID",
+                reviews.reviewer_agent_id.clone().unwrap_or_default(),
+                false,
+                move |value| {
+                    if contract {
+                        Message::SetContractReviewerAgent(id, value)
+                    } else {
+                        Message::SetReviewerAgent(id, value)
+                    }
+                },
+            )
+            .enabled(enabled, reason),
+        );
+    }
+    rows
 }
 
 fn path_rows(
@@ -733,36 +835,11 @@ fn node_form(app: &Forseti, id: NodeId, kind: &NodeKind, active: bool) -> Vec<Ro
                         move |v| Message::SetAgentSchedule(id, v),
                     ));
                 }
-                out.push(RowSpec::toggle_if(
-                    "inspector:f:agent_plan_review",
-                    "Plan review",
-                    agent.reviews.plan == ReviewMode::Required,
-                    Message::SetAgentPlanReview(
-                        id,
-                        if agent.reviews.plan == ReviewMode::Required {
-                            ReviewMode::Off
-                        } else {
-                            ReviewMode::Required
-                        },
-                    ),
-                    !active,
-                    LOCK_REASON,
-                ));
-                out.push(RowSpec::toggle_if(
-                    "inspector:f:agent_diff_review",
-                    "Diff review",
-                    agent.reviews.diff == ReviewMode::Required,
-                    Message::SetAgentDiffReview(
-                        id,
-                        if agent.reviews.diff == ReviewMode::Required {
-                            ReviewMode::Off
-                        } else {
-                            ReviewMode::Required
-                        },
-                    ),
-                    !active,
-                    LOCK_REASON,
-                ));
+                if let Some(reviews) = app.active_tab().workflow.contract_reviews(id) {
+                    out.extend(review_policy(id, &reviews, active, true, false));
+                } else {
+                    out.extend(review_policy(id, &agent.reviews, active, false, false));
+                }
             }
 
             if agent.mode == AgentMode::Embedded {
@@ -991,36 +1068,11 @@ fn node_form(app: &Forseti, id: NodeId, kind: &NodeKind, active: bool) -> Vec<Ro
                     move |v| Message::SetGroupSchedule(id, v),
                 ));
             }
-            out.push(RowSpec::toggle_if(
-                "inspector:f:group_plan_review",
-                "Plan review",
-                group.reviews.plan == ReviewMode::Required,
-                Message::SetGroupPlanReview(
-                    id,
-                    if group.reviews.plan == ReviewMode::Required {
-                        ReviewMode::Off
-                    } else {
-                        ReviewMode::Required
-                    },
-                ),
-                !active,
-                LOCK_REASON,
-            ));
-            out.push(RowSpec::toggle_if(
-                "inspector:f:group_diff_review",
-                "Diff review",
-                group.reviews.diff == ReviewMode::Required,
-                Message::SetGroupDiffReview(
-                    id,
-                    if group.reviews.diff == ReviewMode::Required {
-                        ReviewMode::Off
-                    } else {
-                        ReviewMode::Required
-                    },
-                ),
-                !active,
-                LOCK_REASON,
-            ));
+            if let Some(reviews) = app.active_tab().workflow.contract_reviews(id) {
+                out.extend(review_policy(id, &reviews, active, true, false));
+            } else {
+                out.extend(review_policy(id, &group.reviews, active, false, false));
+            }
             for (index, member) in group.members.iter().enumerate() {
                 out.push(RowSpec::heading(format!("Member {}", index + 1)));
                 out.push(field(
@@ -1780,6 +1832,80 @@ fn node_form(app: &Forseti, id: NodeId, kind: &NodeKind, active: bool) -> Vec<Ro
                 move |v| Message::SetStageField(id, StageField::EnvName, v),
             ));
         }
+        NodeKind::Git(git) => {
+            out.push(ch(
+                "inspector:f:git_action".into(),
+                "Action",
+                [GitAction::Commit, GitAction::Push]
+                    .into_iter()
+                    .map(|action| (action.label().to_owned(), Message::SetGitAction(id, action)))
+                    .collect(),
+                match git.action {
+                    GitAction::Commit => 0,
+                    GitAction::Push => 1,
+                },
+                !active,
+            ));
+            out.push(field_err(
+                app,
+                id,
+                "git_path",
+                "git executable",
+                &git.git_path,
+                false,
+                active,
+                move |v| Message::SetStageField(id, StageField::GitPath, v),
+            ));
+            if git.action == GitAction::Commit {
+                out.push(field_err(
+                    app,
+                    id,
+                    "git_message",
+                    "Commit message",
+                    &git.message,
+                    true,
+                    active,
+                    move |v| Message::SetStageField(id, StageField::GitMessage, v),
+                ));
+            } else {
+                out.push(field_err(
+                    app,
+                    id,
+                    "git_remote",
+                    "Remote",
+                    &git.remote,
+                    false,
+                    active,
+                    move |v| Message::SetStageField(id, StageField::GitRemote, v),
+                ));
+                out.push(field_err(
+                    app,
+                    id,
+                    "git_branch",
+                    "Branch",
+                    &git.branch,
+                    false,
+                    active,
+                    move |v| Message::SetStageField(id, StageField::GitBranch, v),
+                ));
+            }
+            let working_dir = git
+                .working_dir
+                .as_deref()
+                .and_then(|path| path.to_str())
+                .unwrap_or("");
+            out.extend(path_rows(
+                "inspector:git_wd",
+                "Working directory",
+                working_dir,
+                id,
+                PathField::StageWorkingDirectory,
+                BrowseKind::WorkingDirectory,
+                active,
+            ));
+            out.extend(timeout_rows(app, id, active, "inspector:git"));
+            out.push(RowSpec::muted("Git operations require an exact approved diff snapshot. Commit and Push recover from persisted operation state instead of blindly repeating an uncertain side effect."));
+        }
         NodeKind::GithubPr(pr) => {
             out.push(ch(
                 "inspector:f:gh_action".into(),
@@ -1826,6 +1952,14 @@ fn node_form(app: &Forseti, id: NodeId, kind: &NodeKind, active: bool) -> Vec<Ro
                 ));
             }
             if pr.action == GithubPrAction::Create {
+                out.push(field(
+                    "gh_git_bin",
+                    "git executable (PR head)",
+                    &pr.git_path,
+                    false,
+                    active,
+                    move |v| Message::SetStageField(id, StageField::GitPath, v),
+                ));
                 out.push(field(
                     "gh_title",
                     "Title",
@@ -2051,6 +2185,109 @@ fn node_form(app: &Forseti, id: NodeId, kind: &NodeKind, active: bool) -> Vec<Ro
                 }
             };
             out.push(RowSpec::muted(explanation));
+        }
+        NodeKind::Contract(contract) => {
+            out.push(RowSpec::muted(
+                "Contract content is appended to system instructions. Use an External or Orchestrator target for reviews; sections render in order.",
+            ));
+            for (index, section) in contract.sections.iter().enumerate() {
+                out.push(RowSpec::heading(format!("Section {}", index + 1)));
+                out.push(RowSpec::choice(
+                    format!("inspector:f:contract_{index}:kind"),
+                    "Type",
+                    vec![
+                        (
+                            "Static".into(),
+                            Message::SetContractSectionKind(id, index, ContractSectionKind::Static),
+                        ),
+                        (
+                            "Skill".into(),
+                            Message::SetContractSectionKind(id, index, ContractSectionKind::Skill),
+                        ),
+                        (
+                            "Input".into(),
+                            Message::SetContractSectionKind(id, index, ContractSectionKind::Input),
+                        ),
+                    ],
+                    match section {
+                        crate::model::ContractSection::Static(_) => 0,
+                        crate::model::ContractSection::Skill(_) => 1,
+                        crate::model::ContractSection::Input => 2,
+                    },
+                    !active,
+                    LOCK_REASON,
+                ));
+                match section {
+                    crate::model::ContractSection::Static(text) => out.push(ti(
+                        format!("inspector:f:contract_{index}:text"),
+                        "Static text",
+                        text.clone(),
+                        true,
+                        !active,
+                        move |value| Message::SetContractSectionText(id, index, value),
+                    )),
+                    crate::model::ContractSection::Skill(path) => out.push(ti(
+                        format!("inspector:f:contract_{index}:path"),
+                        "Skill path",
+                        path.display().to_string(),
+                        false,
+                        !active,
+                        move |value| Message::SetContractSkill(id, index, value),
+                    )),
+                    crate::model::ContractSection::Input => out.push(RowSpec::muted(
+                        "Insert the received input at this position.",
+                    )),
+                }
+                out.push(RowSpec::button_if(
+                    format!("inspector:f:contract_{index}:up"),
+                    "Move section up",
+                    Message::MoveContractSectionUp(id, index),
+                    !active && index > 0,
+                    if active { LOCK_REASON } else { "first section" },
+                ));
+                out.push(RowSpec::button_if(
+                    format!("inspector:f:contract_{index}:down"),
+                    "Move section down",
+                    Message::MoveContractSectionDown(id, index),
+                    !active && index + 1 < contract.sections.len(),
+                    if active {
+                        LOCK_REASON
+                    } else {
+                        "last section"
+                    },
+                ));
+                out.push(btn(
+                    format!("inspector:f:contract_{index}:remove"),
+                    "Remove section",
+                    Message::RemoveContractSection(id, index),
+                    !active,
+                ));
+            }
+            out.push(btn(
+                "inspector:f:contract_add_static".into(),
+                "Add static",
+                Message::AddContractSection(
+                    id,
+                    crate::model::ContractSection::Static(String::new()),
+                ),
+                !active,
+            ));
+            out.push(btn(
+                "inspector:f:contract_add_skill".into(),
+                "Add skill",
+                Message::AddContractSection(
+                    id,
+                    crate::model::ContractSection::Skill(std::path::PathBuf::new()),
+                ),
+                !active,
+            ));
+            out.push(btn(
+                "inspector:f:contract_add_input".into(),
+                "Add input",
+                Message::AddContractSection(id, crate::model::ContractSection::Input),
+                !active,
+            ));
+            out.extend(review_policy(id, &contract.reviews, active, false, true));
         }
         NodeKind::WorkflowTool(definition) => {
             let tool_name = app.draft_ref(id, "name").unwrap_or(&definition.name);
@@ -2309,6 +2546,7 @@ pub fn inputs_panel(app: &Forseti) -> PanelSpec {
                     | NodeKind::Image { .. }
                     | NodeKind::Scope { .. }
                     | NodeKind::Media { .. }
+                    | NodeKind::Contract(_)
             )
         })
         .count();
@@ -2384,6 +2622,43 @@ pub fn inputs_panel(app: &Forseti) -> PanelSpec {
                         }
                         .enabled(!active, LOCK_REASON),
                     );
+                }
+            }
+            NodeKind::Contract(contract) => {
+                let node_id = node.id;
+                rows.push(RowSpec::heading(format!("{} · Contract", node.title)));
+                for (index, section) in contract.sections.iter().enumerate() {
+                    match section {
+                        crate::model::ContractSection::Static(_) => {
+                            if tab.contract_contents.contains_key(&(node.id, index)) {
+                                rows.push(
+                                    RowSpec {
+                                        key: Some(format!("in:contract:{}:{index}", node.id.0)),
+                                        label: format!("Section {} · Static", index + 1),
+                                        text: String::new(),
+                                        action: Some(RowAction::Contract {
+                                            node_id,
+                                            section: index,
+                                        }),
+                                        ..RowSpec::note("")
+                                    }
+                                    .enabled(!active, LOCK_REASON),
+                                );
+                            }
+                        }
+                        crate::model::ContractSection::Skill(path) => rows.push(ti(
+                            format!("in:contract:{}:{index}:path", node.id.0),
+                            &format!("Section {} · Skill path", index + 1),
+                            path.display().to_string(),
+                            false,
+                            !active,
+                            move |value| Message::SetContractSkill(node_id, index, value),
+                        )),
+                        crate::model::ContractSection::Input => rows.push(RowSpec::muted(format!(
+                            "Section {} · received input",
+                            index + 1
+                        ))),
+                    }
                 }
             }
             NodeKind::Image { path } => {

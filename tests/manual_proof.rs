@@ -476,6 +476,7 @@ async fn seed_review_db(dir: &std::path::Path) -> Seed {
             reviews: ReviewRequirements {
                 plan: forseti::model::ReviewMode::Required,
                 diff: forseti::model::ReviewMode::Off,
+                ..forseti::model::ReviewRequirements::default()
             },
             ..AgentDefinition::default()
         }),

@@ -127,6 +127,7 @@ pub struct NodeExecution {
     pub agent_id: String,
     pub history: Vec<crate::model::AgentMessage>,
     pub dispatcher: Arc<dyn ToolDispatcher>,
+    pub contract_instructions: Option<String>,
 }
 
 impl std::fmt::Debug for NodeExecution {
@@ -143,13 +144,17 @@ impl std::fmt::Debug for NodeExecution {
             .field("run_id", &self.run_id)
             .field("agent_id", &self.agent_id)
             .field("dispatcher", &self.dispatcher)
+            .field("contract_instructions", &self.contract_instructions)
             .finish()
     }
 }
 
 impl NodeExecution {
-    pub async fn execute(self) -> Result<NodeOutput, NodeFailure> {
+    pub async fn execute(self, store: &Arc<crate::store::Store>) -> Result<NodeOutput, NodeFailure> {
         match self.kind {
+            NodeKind::Contract(definition) => {
+                crate::contract::render(&definition, &self.received).map(one_text)
+            }
             NodeKind::Chat { text } => {
                 if text.trim().is_empty() {
                     return Err(NodeFailure::new("chat input is empty"));
@@ -230,7 +235,7 @@ impl NodeExecution {
                 }
                 Ok(NodeOutput::empty())
             }
-            NodeKind::Agent(definition) => {
+            NodeKind::Agent(mut definition) => {
                 if let Some(message) = self.connected_tool_failures.first() {
                     return Err(NodeFailure::new(format!(
                         "connected Tool is invalid: {message}"
@@ -249,6 +254,9 @@ impl NodeExecution {
                             connected.name()
                         )));
                     }
+                }
+                if let Some(instructions) = self.contract_instructions {
+                    definition.system_prompt.push_str(&instructions);
                 }
                 let request = AgentRequest {
                     run_id: self.run_id,
@@ -319,8 +327,15 @@ impl NodeExecution {
             | NodeKind::FileWrite { .. }
             | NodeKind::Env { .. }
             | NodeKind::GithubPr(_)
+            | NodeKind::Git(_)
             | NodeKind::JiraIssue(_)) => {
-                crate::stage::execute(&kind, self.received, &self.run_working_dir).await
+                let context = crate::stage::StageContext {
+                    run_id: self.run_id,
+                    node_id: self.node_id,
+                    run_working_dir: &self.run_working_dir,
+                    store,
+                };
+                crate::stage::execute(&kind, self.received, context).await
             }
             NodeKind::TextOutput => validate_output(
                 self.received.iter(),
@@ -598,6 +613,22 @@ impl Runner {
             let id = self.order[self.cursor];
             let node = self.workflow.nodes[&id].clone();
             let received = self.runs[&id].received.clone();
+            let incoming_contract = self.incoming_contract(id);
+            if let Some(contract_id) = incoming_contract {
+                if self.runs.get(&contract_id).map(|run| run.status) != Some(NodeStatus::Succeeded) {
+                    self.set_status(
+                        id,
+                        NodeStatus::Skipped,
+                        vec![format!(
+                            "Contract {} did not succeed",
+                            self.workflow.node_title(contract_id).unwrap_or_default()
+                        )],
+                    );
+                    self.cursor += 1;
+                    continue;
+                }
+            }
+            let contract_ready = incoming_contract.is_some();
             let has_incoming_data = self
                 .workflow
                 .edges
@@ -605,6 +636,7 @@ impl Runner {
                 .any(|edge| edge.to == id && edge.to_port != PortId::Tools);
             if node.kind.has_data_input()
                 && received.is_empty()
+                && !contract_ready
                 && (!node.kind.input_optional() || has_incoming_data)
             {
                 self.set_status(id, NodeStatus::Skipped, Vec::new());
@@ -635,6 +667,7 @@ impl Runner {
 
             let connected_tool_failures = self.connected_tool_failures(id);
             let tools = self.connected_tool_definitions(id);
+            let contract_instructions = self.contract_instructions(id);
             let pending_members = match &node.kind {
                 NodeKind::Agent(definition)
                     if matches!(
@@ -642,26 +675,41 @@ impl Runner {
                         AgentMode::External | AgentMode::Orchestrator
                     ) =>
                 {
+                    let reviews = self
+                        .contract_reviews(id)
+                        .unwrap_or_else(|| definition.reviews.clone());
+                    let instructions = external_agent_instructions(
+                        &definition.system_prompt,
+                        contract_instructions.as_deref(),
+                        &reviews,
+                    );
                     Some((
                         definition.start,
                         GroupFlow::Sequential,
-                        definition.reviews,
-                        vec![(
-                            definition.agent_id.clone(),
-                            definition.system_prompt.clone(),
-                        )],
+                        reviews,
+                        vec![(definition.agent_id.clone(), instructions)],
                     ))
                 }
-                NodeKind::AgentGroup(group) => Some((
-                    group.start,
-                    group.flow,
-                    group.reviews,
-                    group
+                NodeKind::AgentGroup(group) => {
+                    let reviews = self
+                        .contract_reviews(id)
+                        .unwrap_or_else(|| group.reviews.clone());
+                    let members = group
                         .members
                         .iter()
-                        .map(|member| (member.agent_id.clone(), member.instructions.clone()))
-                        .collect(),
-                )),
+                        .map(|member| {
+                            (
+                                member.agent_id.clone(),
+                                external_agent_instructions(
+                                    &member.instructions,
+                                    contract_instructions.as_deref(),
+                                    &reviews,
+                                ),
+                            )
+                        })
+                        .collect();
+                    Some((group.start, group.flow, reviews, members))
+                }
                 _ => None,
             };
             if let Some((start, flow, reviews, members)) = pending_members {
@@ -674,7 +722,7 @@ impl Runner {
                         instructions,
                         values: received.clone(),
                         tools: tools.clone(),
-                        reviews,
+                        reviews: reviews.clone(),
                     })
                     .collect::<Vec<_>>();
                 let pending = PendingAgentGroup {
@@ -713,6 +761,7 @@ impl Runner {
                 agent_id,
                 history: self.history.clone(),
                 dispatcher: services.dispatcher.clone(),
+                contract_instructions,
             });
         }
         RunStep::Finished(self.finish_status())
@@ -922,11 +971,47 @@ impl Runner {
             .collect()
     }
 
+    fn incoming_contract(&self, id: NodeId) -> Option<NodeId> {
+        self.workflow.incoming_contract(id)
+    }
+
+    fn contract_reviews(&self, id: NodeId) -> Option<ReviewRequirements> {
+        self.workflow.contract_reviews(id)
+    }
+
+    fn contract_instructions(&self, id: NodeId) -> Option<String> {
+        let contract_id = self.incoming_contract(id)?;
+        let run = self.runs.get(&contract_id)?;
+        if run.status != NodeStatus::Succeeded {
+            return None;
+        }
+        let title = self.workflow.node_title(contract_id)?;
+        let text = run
+            .emitted
+            .get(&PortId::Out)?
+            .iter()
+            .filter_map(|value| match value.as_ref() {
+                GraphValue::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(format!("\n\n## Contract: {title}\n\n{text}"))
+    }
+
     fn propagate(&mut self, id: NodeId, emitted: &BTreeMap<PortId, Vec<Arc<GraphValue>>>) {
         let source_title = self.workflow.node_title(id).unwrap_or_default().to_owned();
         let edges = self.workflow.edges.clone();
         for edge in edges {
             if edge.from != id || edge.to_port == PortId::Tools {
+                continue;
+            }
+            let contract_instruction = self.workflow.nodes.get(&id).is_some_and(|node| {
+                matches!(node.kind, NodeKind::Contract(_))
+            }) && self.workflow.nodes.get(&edge.to).is_some_and(|node| {
+                matches!(node.kind, NodeKind::Agent(_) | NodeKind::AgentGroup(_))
+            });
+            if contract_instruction {
                 continue;
             }
             let Some(values) = emitted.get(&edge.from_port) else {
@@ -995,8 +1080,8 @@ pub fn validate_configuration_issues(
     for node in workflow.nodes.values() {
         match &node.kind {
             NodeKind::Tool(tool) => {
-                if let Err(error) = tool::validate_tool(tool) {
-                    issues.push((node.id, ValidationIssue::new("tool", error)));
+                if let Err((field, error)) = tool::validate_tool_with_field(tool) {
+                    issues.push((node.id, ValidationIssue::new(field, error)));
                 }
             }
             NodeKind::WorkflowTool(definition) => {
@@ -1040,6 +1125,7 @@ pub fn validate_configuration_issues(
         }
         for issue in crate::stage::validate_fields(&node.kind)
             .into_iter()
+            .chain(crate::contract::validate_fields(&node.kind))
             .chain(crate::decision::validate_fields(&node.kind))
             .chain(crate::webhook::validate_fields(&node.kind))
         {
@@ -1099,6 +1185,9 @@ pub(crate) fn validate_configuration(
             _ => {}
         }
         if let Err(error) = crate::stage::validate_kind(&node.kind) {
+            return Err(format!("{}: {error}", node.title));
+        }
+        if let Err(error) = crate::contract::validate_kind(&node.kind) {
             return Err(format!("{}: {error}", node.title));
         }
         if let Err(error) = crate::decision::validate_kind(&node.kind) {
@@ -1261,6 +1350,24 @@ fn one(value: Arc<GraphValue>, port: PortId) -> NodeOutput {
         emitted: BTreeMap::from([(port, vec![value])]),
         ..NodeOutput::empty()
     }
+}
+
+fn external_agent_instructions(
+    base: &str,
+    contract: Option<&str>,
+    reviews: &ReviewRequirements,
+) -> String {
+    let mut instructions = base.to_owned();
+    if let Some(contract) = contract {
+        instructions.push_str(contract);
+    }
+    if reviews.plan == crate::model::ReviewMode::Required {
+        instructions.push_str("\n\nForseti policy: submit a plan with forseti_submit_plan and wait for approval before doing work or calling connected tools.");
+    }
+    if reviews.diff == crate::model::ReviewMode::Required {
+        instructions.push_str("\n\nForseti policy: submit the final diff with forseti_submit_diff and do not commit, push, or create a PR until review is approved.");
+    }
+    instructions
 }
 
 fn one_text(text: String) -> NodeOutput {
@@ -1552,6 +1659,24 @@ mod tests {
         }
     }
 
+    async fn execute_node(mut execution: NodeExecution) -> Result<NodeOutput, NodeFailure> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::store::Store::open(dir.path().join("runtime.redb")).expect("store");
+        if matches!(&execution.kind, NodeKind::Git(_) | NodeKind::GithubPr(_)) {
+            // Durable delivery stages persist their operation against a real run.
+            let record = store
+                .create_run(
+                    None,
+                    execution.run_working_dir.clone(),
+                    Workflow::default(),
+                    None,
+                )
+                .expect("run record");
+            execution.run_id = record.id;
+        }
+        execution.execute(&store).await
+    }
+
     async fn run(workflow: Workflow) -> Runner {
         run_in(workflow, &std::env::current_dir().expect("cwd")).await
     }
@@ -1563,7 +1688,7 @@ mod tests {
             match runner.next_step(&services) {
                 RunStep::Execute(execution) => {
                     let id = execution.node_id;
-                    let result = execution.execute().await;
+                    let result = execute_node(execution).await;
                     runner.complete(id, result);
                 }
                 RunStep::WaitForHuman(pending) => {
@@ -1585,7 +1710,7 @@ mod tests {
             match runner.next_step(&services) {
                 RunStep::Execute(execution) => {
                     let id = execution.node_id;
-                    let result = execution.execute().await;
+                    let result = execute_node(execution).await;
                     runner.complete(id, result);
                 }
                 RunStep::WaitForHuman(pending) => {
@@ -2308,7 +2433,7 @@ mod tests {
             match runner.next_step(&services) {
                 RunStep::Execute(execution) => {
                     let id = execution.node_id;
-                    let result = execution.execute().await;
+                    let result = execute_node(execution).await;
                     runner.complete(id, result);
                 }
                 RunStep::WaitForHuman(pending) => {
@@ -2354,6 +2479,93 @@ mod tests {
                 .to_string()
                 .contains("callable workflows require a Start addressed to an external agent")
         );
+    }
+
+    #[tokio::test]
+    async fn contract_reaches_external_instructions_without_duplicating_inputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("SKILL.md"), "skill contents").expect("skill");
+        let mut workflow = Workflow::default();
+        let start = workflow.add_node(
+            NodeKind::Start(StartDefinition {
+                source: crate::model::StartSource::Chat,
+                ..StartDefinition::default()
+            }),
+            Point::default(),
+            None,
+        );
+        let contract = workflow.add_node(
+            NodeKind::Contract(crate::model::ContractDefinition {
+                sections: vec![
+                    crate::model::ContractSection::Static("A".into()),
+                    crate::model::ContractSection::Skill("SKILL.md".into()),
+                    crate::model::ContractSection::Input,
+                    crate::model::ContractSection::Static("B".into()),
+                ],
+                reviews: ReviewRequirements {
+                    plan: crate::model::ReviewMode::Required,
+                    diff: crate::model::ReviewMode::Required,
+                    ..ReviewRequirements::default()
+                },
+            }),
+            Point { x: 160.0, y: 0.0 },
+            None,
+        );
+        workflow.nodes.get_mut(&contract).expect("contract").title = "Contract title".into();
+        let agent = workflow.add_node(
+            NodeKind::Agent(AgentDefinition {
+                agent_id: "target".into(),
+                mode: AgentMode::External,
+                system_prompt: "base".into(),
+                ..AgentDefinition::default()
+            }),
+            Point { x: 320.0, y: 0.0 },
+            None,
+        );
+        let end = workflow.add_node(NodeKind::End(EndDefinition {
+            target: crate::model::EndTarget::Chat,
+        }), Point { x: 480.0, y: 0.0 }, None);
+        workflow.connect(start, PortId::Out, contract, PortId::In).expect("start to contract");
+        workflow.connect(start, PortId::Out, agent, PortId::In).expect("start to agent");
+        workflow.connect(contract, PortId::Out, agent, PortId::In).expect("contract to agent");
+        workflow.connect(agent, PortId::Out, end, PortId::In).expect("agent to end");
+
+        let mut runner = Runner::new_with_inputs(
+            workflow.clone(),
+            dir.path().to_path_buf(),
+            text_start_values("C"),
+        )
+        .expect("runner");
+        assert!(matches!(
+            &workflow.nodes.get(&contract).expect("saved contract").kind,
+            NodeKind::Contract(definition)
+                if matches!(definition.sections.get(1), Some(crate::model::ContractSection::Skill(path)) if path == &PathBuf::from("SKILL.md"))
+        ));
+        assert!(matches!(
+            &runner.workflow().nodes.get(&contract).expect("resolved contract").kind,
+            NodeKind::Contract(definition)
+                if matches!(definition.sections.get(1), Some(crate::model::ContractSection::Static(text)) if text.contains("skill contents"))
+        ));
+
+        let services = services();
+        let pending = loop {
+            match runner.next_step(&services) {
+                RunStep::Execute(execution) => {
+                    let id = execution.node_id;
+                    let result = execute_node(execution).await;
+                    assert!(runner.complete(id, result));
+                }
+                RunStep::WaitForAgents(pending) => break pending,
+                other => panic!("unexpected run step: {other:?}"),
+            }
+        };
+        let member = &pending.members[0];
+        assert_eq!(member.values.len(), 1);
+        assert!(matches!(member.values[0].value.as_ref(), GraphValue::Text(text) if text == "C"));
+        assert_eq!(member.instructions.matches("## Contract: Contract title").count(), 1);
+        assert!(member.instructions.starts_with("base\n\n## Contract: Contract title\n\nA\n\n## Skill: SKILL.md\n\nskill contents\n\nC\n\nB"));
+        assert!(member.instructions.contains("forseti_submit_plan"));
+        assert!(member.instructions.contains("forseti_submit_diff"));
     }
 
     #[test]
@@ -2588,7 +2800,7 @@ mod tests {
             match runner.next_step(&services) {
                 RunStep::Execute(execution) => {
                     let id = execution.node_id;
-                    let result = execution.execute().await;
+                    let result = execute_node(execution).await;
                     runner.complete(id, result);
                 }
                 RunStep::WaitForHuman(_) | RunStep::WaitForAgents(_) => {
@@ -2651,7 +2863,7 @@ mod tests {
             match runner.next_step(&services) {
                 RunStep::Execute(execution) => {
                     let id = execution.node_id;
-                    let result = execution.execute().await;
+                    let result = execute_node(execution).await;
                     runner.complete(id, result);
                 }
                 RunStep::WaitForHuman(pending) => {
@@ -2770,7 +2982,7 @@ mod tests {
             match runner.next_step(&services) {
                 RunStep::Execute(execution) => {
                     let id = execution.node_id;
-                    let result = execution.execute().await;
+                    let result = execute_node(execution).await;
                     runner.complete(id, result);
                 }
                 RunStep::WaitForHuman(_) => break,
@@ -2880,7 +3092,7 @@ mod tests {
                 );
             } else {
                 let id = execution.node_id;
-                let result = execution.execute().await;
+                let result = execute_node(execution).await;
                 runner.complete(id, result);
             }
         }
@@ -3808,7 +4020,7 @@ mod tests {
             match runner.next_step(&services) {
                 RunStep::Execute(execution) => {
                     let id = execution.node_id;
-                    let result = execution.execute().await;
+                    let result = execute_node(execution).await;
                     runner.complete(id, result);
                 }
                 RunStep::WaitForHuman(pending) => {
@@ -3901,6 +4113,25 @@ mod tests {
     #[tokio::test]
     async fn github_pr_actions_build_gh_arguments_and_route_nonzero_exits() {
         let root = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "runner@example.test"]);
+        git(&["config", "user.name", "Runner Test"]);
+        std::fs::write(root.path().join("file.txt"), "before\n").unwrap();
+        git(&["add", "file.txt"]);
+        git(&["commit", "-m", "before"]);
         let recorded = ["create", "comment", "view", "failure"]
             .iter()
             .map(|name| root.path().join(format!("{name}-args.txt")))
@@ -3993,10 +4224,18 @@ mod tests {
             RunStatus::Completed,
             "a nonzero gh exit is a route, not a failed run"
         );
-        assert_eq!(
-            std::fs::read_to_string(&recorded[0]).expect("create arguments"),
-            "pr create --title Title --body from-input --repo owner/repo --draft"
+        let create_args = std::fs::read_to_string(&recorded[0]).expect("create arguments");
+        assert!(
+            create_args.starts_with(
+                "pr create --title Title --body from-input\n\n<!-- Forseti-Operation: "
+            ),
+            "{create_args}"
         );
+        assert!(
+            create_args.contains(" --> --repo owner/repo --head "),
+            "{create_args}"
+        );
+        assert!(create_args.ends_with(" --draft"), "{create_args}");
         assert_eq!(
             emitted_text(&runner, create, PortId::True).as_deref(),
             Some("https://github.com/owner/repo/pull/1\n")
@@ -4166,6 +4405,16 @@ mod tests {
             crate::model::Point { x: 150.0, y: 0.0 },
             None,
         );
+        let git = workflow.add_node(
+            NodeKind::Git(crate::model::GitDefinition::default()),
+            crate::model::Point { x: 450.0, y: 0.0 },
+            None,
+        );
+        let tool = workflow.add_node(
+            NodeKind::Tool(crate::model::CommandTool::default()),
+            crate::model::Point { x: 600.0, y: 0.0 },
+            None,
+        );
         let end = workflow.add_node(
             NodeKind::End(crate::model::EndDefinition {
                 target: crate::model::EndTarget::Chat,
@@ -4200,6 +4449,8 @@ mod tests {
             http_keys.contains("url") && http_keys.contains("timeout"),
             "{http_keys:?}"
         );
+        assert!(keys_for(git).contains("git_message"));
+        assert!(keys_for(tool).contains("description"));
 
         let mut model = crate::model::DecisionDefinition {
             mode: crate::model::DecisionMode::Model,

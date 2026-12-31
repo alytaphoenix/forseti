@@ -372,6 +372,18 @@ impl Harness {
         self.wait_for_screen(needle)
     }
 
+    fn focus_line(&mut self, needle: &str) -> bool {
+        let focused = format!("> {needle}");
+        for _ in 0..160 {
+            if self.screen.text().lines().any(|line| line.contains(&focused)) {
+                return true;
+            }
+            self.session.send(b"\t").expect("send focus key");
+            self.pump(30);
+        }
+        false
+    }
+
     fn quit_cleanly(&mut self) {
         self.send(b"\x11"); // Ctrl+Q
         self.pump(200);
@@ -510,6 +522,93 @@ fn pty_40x12_region_switcher_focuses_controls_and_exits_zero() {
         h.raw.windows(6).any(|w| w == b"\x1b[?25h"),
         "Show cursor missing"
     );
+}
+
+#[test]
+fn pty_contract_creation_reviewer_selection_and_narrow_focus() {
+    let mut h = Harness::spawn(&[]);
+    assert!(h.wait_for_screen("Forseti"), "initial render missing");
+    h.send(b"\x0e"); // Ctrl+N
+    assert!(h.wait_for_screen("New workflow"), "new workflow dialog missing");
+    h.send(b"\r"); // Blank workflow
+    assert!(h.expect_fresh("Open library"), "blank workflow detail missing");
+
+    assert!(
+        h.focus_line("Open library"),
+        "Open library was not focusable:\n{}",
+        h.screen.text()
+    );
+    h.send(b"\r");
+    assert!(h.expect_fresh("Template library"), "library did not open");
+    assert!(
+        h.focus_line("Search name"),
+        "library search was not focusable:\n{}",
+        h.screen.text()
+    );
+    h.send(b"Contract");
+    assert!(
+        h.expect_fresh("Contract —"),
+        "Contract template was not filtered:\n{}",
+        h.screen.text()
+    );
+    assert!(
+        h.focus_line("Contract —"),
+        "Contract template was not focusable:\n{}",
+        h.screen.text()
+    );
+    h.send(b"\r");
+    assert!(
+        h.focus_line("Add & configure"),
+        "Contract add action was not focusable:\n{}",
+        h.screen.text()
+    );
+    h.send(b"\r");
+    assert!(
+        h.expect_fresh("Contract content is appended"),
+        "Contract node was not created:\n{}",
+        h.screen.text()
+    );
+
+    assert!(
+        h.focus_line("Reviewer"),
+        "reviewer choice was not focusable:\n{}",
+        h.screen.text()
+    );
+    h.send(b"\x1b[C"); // Human -> Agent
+    h.send(b"\x1b[C"); // Agent -> Agent -> Human
+    assert!(
+        h.focus_line("Reviewer agent ID"),
+        "reviewer agent field did not appear:\n{}",
+        h.screen.text()
+    );
+    h.send(b"pty-reviewer");
+    assert!(
+        h.expect_fresh("pty-reviewer"),
+        "reviewer agent ID was not edited:\n{}",
+        h.screen.text()
+    );
+
+    h.resize(40, 12);
+    assert!(h.wait_for_screen("Region"), "40x12 region switcher missing");
+    assert!(
+        h.focus_line("Region"),
+        "40x12 region switcher was not focusable:\n{}",
+        h.screen.text()
+    );
+    h.send(b"\x1b[C");
+    h.send(b"\x1b[C"); // Outline -> Detail -> Inspector
+    assert!(
+        h.wait_for_screen("Region 3/3: Configure"),
+        "Contract inspector missing after resize:\n{}",
+        h.screen.text()
+    );
+    h.send(b"\t");
+    assert!(
+        h.focus_line("Node title"),
+        "40x12 Contract inspector lost focus:\n{}",
+        h.screen.text()
+    );
+    h.quit_cleanly();
 }
 
 #[test]

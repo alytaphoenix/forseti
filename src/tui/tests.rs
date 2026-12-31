@@ -196,6 +196,58 @@ fn row_texts(rows: &[RowSpec]) -> String {
 }
 
 #[test]
+fn contract_editor_rows_expose_reorder_and_review_policy() {
+    let mut workflow = crate::model::Workflow::default();
+    let id = workflow.add_node(
+        NodeKind::Contract(crate::model::ContractDefinition {
+            sections: vec![crate::model::ContractSection::Static("Plan first".into())],
+            reviews: crate::model::ReviewRequirements {
+                plan: crate::model::ReviewMode::Required,
+                diff: crate::model::ReviewMode::Required,
+                reviewer: crate::model::ReviewerKind::AgentThenHuman,
+                reviewer_agent_id: Some("reviewer".into()),
+            },
+        }),
+        Point::default(),
+        Some("Contract"),
+    );
+    let mut app = isolated_app();
+    let revision = app.active_tab().workflow_revision;
+    let _ = app::update(
+        &mut app,
+        Message::WorkflowLoaded(
+            std::path::PathBuf::from("/tmp/contract-editor.forseti.json"),
+            revision,
+            Ok(workflow),
+        ),
+    );
+    app.active_tab_mut().selected_node = Some(id);
+
+    let inspector = super::forms::inspector_panel(&app);
+    let labels = row_texts(&inspector.rows);
+    for expected in [
+        "Move section up",
+        "Move section down",
+        "Add static",
+        "Add skill",
+        "Add input",
+        "Plan before work",
+        "Review before push",
+        "Agent → Human",
+    ] {
+        assert!(labels.contains(expected), "missing {expected}: {labels}");
+    }
+    let inputs = super::forms::inputs_panel(&app);
+    assert!(inputs.rows.iter().any(|row| matches!(
+        row.action,
+        Some(RowAction::Contract {
+            node_id,
+            section: 0
+        }) if node_id == id
+    )));
+}
+
+#[test]
 fn responsive_render_sizes_focus_and_buffer_assertions() {
     let mut app = isolated_app();
     let _ = app::update(&mut app, Message::CreateAgentStarter);
@@ -1236,7 +1288,15 @@ fn library_pin_add_save_template_new_workflow_and_orchestrator_bounds() {
 
     bench.tui.apply_message(Message::OpenLibrary, &bench.driver);
     assert_eq!(bench.tui.app.modal, Some(ModalKind::Library));
-    let first_template = bench.tui.app.library.all().next().unwrap().id.clone();
+    let first_template = bench
+        .tui
+        .app
+        .library
+        .all()
+        .find(|template| template.id.as_str() == "builtin:chat")
+        .unwrap()
+        .id
+        .clone();
     bench.tui.library_selected = Some(first_template.clone());
     let lib_panel = super::modals::modal_panel(&bench.tui.app, &bench.tui).unwrap();
     assert!(
@@ -1548,6 +1608,9 @@ fn activity_gates_approvals_attention_reviews_and_sessions_labels() {
         },
         status: ReviewStatus::Pending,
         overall_note: String::new(),
+        reviewer: crate::model::ReviewerKind::Human,
+        reviewer_agent_id: None,
+        agent_review: None,
         threads: Vec::new(),
         comments: Vec::new(),
     };
