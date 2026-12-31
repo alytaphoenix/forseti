@@ -23,10 +23,12 @@ use reqwest::{
 
 use crate::{
     model::{
-        CodeStageDefinition, FilePredicate, GithubPrDefinition, HttpRequestDefinition,
-        HumanGateParameter, JiraIssueDefinition, NodeKind, PortId, Value as GraphValue,
+        CodeStageDefinition, FilePredicate, GithubPrDefinition, GitAction, GitDefinition,
+        HttpRequestDefinition, HumanGateParameter, JiraIssueDefinition, NodeId, NodeKind, PortId,
+        RunId, Value as GraphValue,
     },
     run::{NodeFailure, NodeOutput, ReceivedValue},
+    store::Store,
     tool,
 };
 
@@ -34,12 +36,21 @@ use crate::{
 pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
 pub const MAX_STAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub struct StageContext<'a> {
+    pub run_id: RunId,
+    pub node_id: NodeId,
+    pub run_working_dir: &'a Path,
+    pub store: &'a Arc<Store>,
+}
+
 pub async fn execute(
     kind: &NodeKind,
     received: Vec<ReceivedValue>,
-    run_working_dir: &Path,
+    context: StageContext<'_>,
 ) -> Result<NodeOutput, NodeFailure> {
     let label = kind.default_title();
+    let run_working_dir = context.run_working_dir;
     match kind {
         NodeKind::CodeStage(definition) => {
             code_stage(definition, &received, &label, run_working_dir).await
@@ -58,7 +69,10 @@ pub async fn execute(
         NodeKind::JsonExtract { pointer } => json_extract(pointer, &received),
         NodeKind::FileWrite { path } => file_write(path, &received, &label, run_working_dir),
         NodeKind::Env { name } => environment_value(name),
-        NodeKind::GithubPr(definition) => github_pr(definition, &received, run_working_dir).await,
+        NodeKind::GithubPr(definition) => {
+            crate::git::github_pr(definition, &received, context).await
+        }
+        NodeKind::Git(definition) => crate::git::execute(definition, &received, context).await,
         NodeKind::JiraIssue(definition) => jira_issue(definition, &received).await,
         other => Err(NodeFailure::new(format!(
             "{} is not a pipeline stage",
@@ -71,7 +85,7 @@ pub async fn execute(
 /// Optional-input stages receive an empty string when nothing arrived. File and
 /// image inputs, which Start reads from a path, reach a stage as that path: the
 /// stage reads or writes the file itself.
-fn received_text(received: &[ReceivedValue], label: &str) -> Result<String, NodeFailure> {
+pub(crate) fn received_text(received: &[ReceivedValue], label: &str) -> Result<String, NodeFailure> {
     let mut parts = Vec::with_capacity(received.len());
     for value in received {
         match value.value.as_ref() {
@@ -108,7 +122,7 @@ fn stage_values(payload: &str, decision: bool) -> BTreeMap<PortId, Vec<Arc<Graph
     ])
 }
 
-fn stage_output(payload: String, decision: bool, diagnostics: Vec<String>) -> NodeOutput {
+pub(crate) fn stage_output(payload: String, decision: bool, diagnostics: Vec<String>) -> NodeOutput {
     NodeOutput {
         emitted: stage_values(&payload, decision),
         diagnostics,
@@ -116,7 +130,7 @@ fn stage_output(payload: String, decision: bool, diagnostics: Vec<String>) -> No
     }
 }
 
-fn text_output(payload: String, diagnostics: Vec<String>) -> NodeOutput {
+pub(crate) fn text_output(payload: String, diagnostics: Vec<String>) -> NodeOutput {
     NodeOutput {
         emitted: BTreeMap::from([(PortId::Out, vec![Arc::new(GraphValue::Text(payload))])]),
         diagnostics,
@@ -124,7 +138,7 @@ fn text_output(payload: String, diagnostics: Vec<String>) -> NodeOutput {
     }
 }
 
-fn resolve_path(path: &Path, run_working_dir: &Path) -> PathBuf {
+pub(crate) fn resolve_path(path: &Path, run_working_dir: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -135,7 +149,7 @@ fn resolve_path(path: &Path, run_working_dir: &Path) -> PathBuf {
 /// Map a finished child process onto stage outputs: stdout is the payload, the
 /// exit status is the decision, and a nonzero exit is a route rather than a
 /// node failure.
-fn process_output(output: tool::ProcessOutput) -> NodeOutput {
+pub(crate) fn process_output(output: tool::ProcessOutput) -> NodeOutput {
     let payload = String::from_utf8_lossy(&output.stdout).into_owned();
     let decision = output.status.success();
     let mut diagnostics = Vec::new();
@@ -476,91 +490,6 @@ fn environment_value(name: &str) -> Result<NodeOutput, NodeFailure> {
     }
 }
 
-/// `gh` arguments for a GitHub PR stage, in the order the CLI expects.
-fn github_args(definition: &GithubPrDefinition, body: &str) -> Vec<String> {
-    let mut args: Vec<String> = Vec::new();
-    match definition.action {
-        crate::model::GithubPrAction::Create => {
-            args.extend([
-                "pr".into(),
-                "create".into(),
-                "--title".into(),
-                definition.title.clone(),
-            ]);
-            args.extend(["--body".into(), body.to_owned()]);
-        }
-        crate::model::GithubPrAction::Comment => {
-            args.extend([
-                "pr".into(),
-                "comment".into(),
-                definition.reference.clone(),
-                "--body".into(),
-                body.to_owned(),
-            ]);
-        }
-        crate::model::GithubPrAction::View => {
-            args.push("pr".into());
-            args.push("view".into());
-            if !definition.reference.trim().is_empty() {
-                args.push(definition.reference.clone());
-            }
-            args.extend([
-                "--json".into(),
-                "number,title,state,url,headRefName,baseRefName".into(),
-            ]);
-        }
-    }
-    if !definition.repo.trim().is_empty() {
-        args.extend(["--repo".into(), definition.repo.clone()]);
-    }
-    if definition.action == crate::model::GithubPrAction::Create {
-        if !definition.base.trim().is_empty() {
-            args.extend(["--base".into(), definition.base.clone()]);
-        }
-        if !definition.head.trim().is_empty() {
-            args.extend(["--head".into(), definition.head.clone()]);
-        }
-        if definition.draft {
-            args.push("--draft".into());
-        }
-    }
-    args
-}
-
-async fn github_pr(
-    definition: &GithubPrDefinition,
-    received: &[ReceivedValue],
-    run_working_dir: &Path,
-) -> Result<NodeOutput, NodeFailure> {
-    let label = NodeKind::GithubPr(definition.clone()).default_title();
-    let input = received_text(received, &label)?;
-    let body = if definition.action == crate::model::GithubPrAction::View || input.is_empty() {
-        definition.body.clone()
-    } else {
-        input
-    };
-    if definition.action == crate::model::GithubPrAction::Comment && body.trim().is_empty() {
-        return Err(NodeFailure::new("github pr comment requires a body"));
-    }
-    let working_dir = definition
-        .working_dir
-        .as_deref()
-        .map(|dir| resolve_path(dir, run_working_dir))
-        .unwrap_or_else(|| run_working_dir.to_path_buf());
-    match tool::run_process(
-        &definition.gh_path,
-        &github_args(definition, &body),
-        &working_dir,
-        definition.timeout_secs,
-        Vec::new(),
-    )
-    .await
-    {
-        Ok(output) => Ok(process_output(output)),
-        Err(message) => Err(NodeFailure::new(message)),
-    }
-}
-
 /// Jira Atlassian Document Format wrapper for a plain-text body.
 fn adf(body: &str) -> serde_json::Value {
     serde_json::json!({
@@ -678,6 +607,7 @@ pub fn configured_working_dir(kind: &NodeKind) -> Option<&Path> {
         NodeKind::CodeStage(definition) => definition.working_dir.as_deref(),
         NodeKind::Container(definition) => Some(definition.workspace.as_path()),
         NodeKind::GithubPr(definition) => definition.working_dir.as_deref(),
+        NodeKind::Git(definition) => definition.working_dir.as_deref(),
         _ => None,
     }
 }
@@ -786,6 +716,11 @@ pub fn validate_fields(kind: &NodeKind) -> Vec<crate::run::ValidationIssue> {
                 push("github", error);
             }
         }
+        NodeKind::Git(definition) => {
+            if let Err(issue) = validate_git(definition) {
+                push(issue.field.as_str(), issue.message);
+            }
+        }
         NodeKind::JiraIssue(definition) => {
             if let Err(error) = validate_jira(definition) {
                 push("jira", error);
@@ -808,6 +743,7 @@ fn validate_timeout_and_limits(kind: &NodeKind) -> Result<(), String> {
         NodeKind::HttpRequest(definition) => Some(definition.timeout_secs),
         NodeKind::RestOutput(definition) => Some(definition.timeout_secs),
         NodeKind::GithubPr(definition) => Some(definition.timeout_secs),
+        NodeKind::Git(definition) => Some(definition.timeout_secs),
         NodeKind::JiraIssue(definition) => Some(definition.timeout_secs),
         _ => None,
     };
@@ -845,9 +781,53 @@ pub(crate) fn validate_http_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_git(definition: &GitDefinition) -> Result<(), crate::run::ValidationIssue> {
+    use crate::run::ValidationIssue;
+
+    if definition.git_path.trim().is_empty() {
+        return Err(ValidationIssue::new("git_path", "Git path must not be empty"));
+    }
+    if definition.action == GitAction::Commit {
+        if definition.message.trim().is_empty() {
+            return Err(ValidationIssue::new(
+                "git_message",
+                "Git commit message must not be empty",
+            ));
+        }
+        if definition.message.contains('\0') {
+            return Err(ValidationIssue::new(
+                "git_message",
+                "Git commit message must not contain NUL",
+            ));
+        }
+    } else {
+        if definition.remote.trim().is_empty() {
+            return Err(ValidationIssue::new("git_remote", "Git remote must not be empty"));
+        }
+        if definition.remote.trim_start().starts_with('-') {
+            return Err(ValidationIssue::new(
+                "git_remote",
+                "Git remote must not start with '-'",
+            ));
+        }
+        if definition.branch.trim_start().starts_with('-') {
+            return Err(ValidationIssue::new(
+                "git_branch",
+                "Git branch must not start with '-'",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_github(definition: &GithubPrDefinition) -> Result<(), String> {
     if definition.gh_path.trim().is_empty() {
         return Err("GitHub CLI path must not be empty".into());
+    }
+    if definition.action == crate::model::GithubPrAction::Create
+        && definition.git_path.trim().is_empty()
+    {
+        return Err("Git path must not be empty".into());
     }
     if definition.reference.trim_start().starts_with('-') {
         return Err("GitHub pull request reference must not start with '-'".into());

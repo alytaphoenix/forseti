@@ -620,12 +620,12 @@ fn delegation_form(app: &Forseti) -> Element<'_, Message> {
         column = column
             .push(
                 checkbox(tab.delegate_plan_review)
-                    .label("Require plan review")
+                    .label("Plan before work")
                     .on_toggle(Message::DelegatePlanReview),
             )
             .push(
                 checkbox(tab.delegate_diff_review)
-                    .label("Require diff review")
+                    .label("Review before push")
                     .on_toggle(Message::DelegateDiffReview),
             )
             .push(

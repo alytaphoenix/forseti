@@ -25,6 +25,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                     | NodeKind::Image { .. }
                     | NodeKind::Scope { .. }
                     | NodeKind::Media { .. }
+                    | NodeKind::Contract(_)
             )
         })
         .count();
@@ -84,6 +85,70 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                         editor.into(),
                     ));
                 }
+            }
+            NodeKind::Contract(contract) => {
+                let mut sections = column![].spacing(style::SPACE_SM).width(Length::Fill);
+                for (index, section) in contract.sections.iter().enumerate() {
+                    match section {
+                        crate::model::ContractSection::Static(_) => {
+                            if let Some(editor) =
+                                app.active_tab().contract_contents.get(&(node.id, index))
+                            {
+                                let editor = text_editor(editor)
+                                    .padding(style::EDITOR_PADDING)
+                                    .size(style::TEXT_BODY)
+                                    .height(Length::Fixed(90.0))
+                                    .style(style::editor_style);
+                                let editor = if active {
+                                    editor
+                                } else {
+                                    editor.on_action(move |action| {
+                                        Message::ContractEdited(node.id, index, action)
+                                    })
+                                };
+                                sections = sections.push(column![
+                                    text(format!("Section {} · Static", index + 1))
+                                        .size(style::TEXT_OVERLINE)
+                                        .color(style::TEXT_DIM),
+                                    editor,
+                                ]
+                                .spacing(style::SPACE_XS));
+                            }
+                        }
+                        crate::model::ContractSection::Skill(path) => {
+                            let value = path.display().to_string();
+                            let field = style::field("Skill path", &value).width(Length::Fill);
+                            let field = if active {
+                                field
+                            } else {
+                                field.on_input(move |value| {
+                                    Message::SetContractSkill(node.id, index, value)
+                                })
+                            };
+                            sections = sections.push(column![
+                                text(format!("Section {} · Skill", index + 1))
+                                    .size(style::TEXT_OVERLINE)
+                                    .color(style::TEXT_DIM),
+                                field,
+                            ]
+                            .spacing(style::SPACE_XS));
+                        }
+                        crate::model::ContractSection::Input => {
+                            sections = sections.push(text(format!(
+                                "Section {} · received input",
+                                index + 1
+                            ))
+                            .size(style::TEXT_SECONDARY)
+                            .color(style::TEXT_MUTED));
+                        }
+                    }
+                }
+                cards = cards.push(card_with_header(
+                    &node.title,
+                    "Contract",
+                    node.kind.template_category(),
+                    sections.into(),
+                ));
             }
             NodeKind::Image { path } => {
                 cards = cards.push(input_file_card(

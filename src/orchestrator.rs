@@ -83,6 +83,7 @@ pub fn build_orchestrator_workflow(setup: &OrchestratorSetup) -> Result<Workflow
         } else {
             ReviewMode::Off
         },
+        ..ReviewRequirements::default()
     };
 
     let mut workflow = Workflow {

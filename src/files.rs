@@ -55,6 +55,14 @@ pub fn load_workflow(path: &Path) -> Result<Workflow, FileError> {
             workflow.validate()?;
             Ok(workflow)
         }
+        // v4 added the current node shape; v5 adds Contract and Git without
+        // changing any existing settings.
+        4 => {
+            raw["format_version"] = serde_json::json!(crate::model::WORKFLOW_FORMAT_VERSION);
+            let workflow: Workflow = serde_json::from_value(raw)?;
+            workflow.validate()?;
+            Ok(workflow)
+        }
         crate::model::WORKFLOW_FORMAT_VERSION => {
             let workflow: Workflow = serde_json::from_value(raw)?;
             workflow.validate()?;
@@ -324,6 +332,7 @@ mod tests {
             NodeKind::GithubPr(crate::model::GithubPrDefinition {
                 action: crate::model::GithubPrAction::Comment,
                 gh_path: "/usr/local/bin/gh".into(),
+                git_path: "git".into(),
                 repo: "owner/repo".into(),
                 reference: "17".into(),
                 title: "Title".into(),
@@ -501,7 +510,7 @@ mod tests {
         let path = root.path().join("bad.forseti.json");
         fs::write(&path, "{").expect("write");
         assert!(load_workflow(&path).is_err());
-        fs::write(&path, serde_json::to_vec(&serde_json::json!({"format_version":5,"name":"bad","nodes":{},"edges":[],"next_node_id":1,"viewport":{"x":0,"y":0,"zoom":1}})).expect("json")).expect("write");
+        fs::write(&path, serde_json::to_vec(&serde_json::json!({"format_version":crate::model::WORKFLOW_FORMAT_VERSION + 1,"name":"bad","nodes":{},"edges":[],"next_node_id":1,"viewport":{"x":0,"y":0,"zoom":1}})).expect("json")).expect("write");
         assert!(
             load_workflow(&path)
                 .unwrap_err()
@@ -588,6 +597,19 @@ mod tests {
             migrated, workflow,
             "legacy boundary blocks load as the Start and End parts they became"
         );
+    }
+
+    #[test]
+    fn v4_migrates_to_the_current_format_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("v4.forseti.json");
+        let workflow = Workflow::default();
+        let mut json = serde_json::to_value(&workflow).expect("to value");
+        json["format_version"] = serde_json::json!(4);
+        std::fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).expect("write fixture");
+        let loaded = load_workflow(&path).expect("migrate v4");
+        assert_eq!(loaded.format_version, crate::model::WORKFLOW_FORMAT_VERSION);
+        assert_eq!(loaded, workflow);
     }
 
     #[test]

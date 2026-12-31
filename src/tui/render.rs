@@ -711,7 +711,15 @@ fn build_panel_text(
         let start = lines.len();
         let style = row_style(focused, row, tui.no_color);
 
-        if let Some(RowAction::Chat { node_id }) = &row.action {
+        let editor_content = match &row.action {
+            Some(RowAction::Chat { node_id }) => app.active_tab().chat_contents.get(node_id),
+            Some(RowAction::Contract { node_id, section }) => app
+                .active_tab()
+                .contract_contents
+                .get(&(*node_id, *section)),
+            _ => None,
+        };
+        if editor_content.is_some() {
             let label_line = format!(
                 "{}{}{}",
                 row.prefix_text(focused),
@@ -723,7 +731,7 @@ fn build_panel_text(
                 lines.push(Line::from(Span::styled(l, style)));
             }
             let content_start = lines.len();
-            if let Some(content) = app.active_tab().chat_contents.get(node_id) {
+            if let Some(content) = editor_content {
                 let line_texts: Vec<String> =
                     content.lines().map(|l| l.text.into_owned()).collect();
                 for lt in &line_texts {

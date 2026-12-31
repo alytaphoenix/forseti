@@ -24,6 +24,10 @@ pub enum RowAction {
     Chat {
         node_id: NodeId,
     },
+    Contract {
+        node_id: NodeId,
+        section: usize,
+    },
     Local,
 }
 

@@ -18,14 +18,15 @@ use crate::{
         DelegateSpec, ExternalRuntime, agent_catalog, is_orchestrator, orchestrator_workers,
     },
     model::{
-        AgentTool, GroupFlow, GroupId, ReviewMode, ReviewRequirements, RunId, StartPolicy, TaskId,
+        AgentTool, GroupFlow, GroupId, ReviewMode, ReviewRequirements, ReviewerKind, RunId,
+        StartPolicy, TaskId,
     },
     review::{ReviewId, ReviewRecord, ReviewThread},
     store::{RunLifecycle, Store},
     task::{MessageAuthor, TaskRecord, TaskStage},
 };
 
-pub const CONTROL_TOOLS: [&str; 10] = [
+pub const CONTROL_TOOLS: [&str; 11] = [
     "forseti_orchestrator_workers",
     "forseti_current_tasks",
     "forseti_complete",
@@ -33,6 +34,7 @@ pub const CONTROL_TOOLS: [&str; 10] = [
     "forseti_submit_plan",
     "forseti_submit_diff",
     "forseti_reply_thread",
+    "forseti_resolve_review",
     "forseti_delegate",
     "forseti_start_tasks",
     "forseti_collect_tasks",
@@ -170,6 +172,37 @@ impl BrokerMcp {
                 .map(|review| review_json(&review))
                 .map_err(|error| error.to_string())
             }
+            "forseti_resolve_review" => {
+                let review_id = required_review(&value, "review_id")?;
+                let approved = value
+                    .get("approved")
+                    .and_then(Json::as_bool)
+                    .ok_or_else(|| "approved is required".to_owned())?;
+                let note = value.get("note").and_then(Json::as_str).unwrap_or("");
+                let review = self
+                    .store
+                    .load_review(review_id)
+                    .map_err(|error| error.to_string())?;
+                let task = self
+                    .store
+                    .load_task(review.task_id)
+                    .map_err(|error| error.to_string())?;
+                if task.run_id != self.config.run_id {
+                    return Err("review is not part of this run".into());
+                }
+                self.runtime
+                    .resolve_agent_review(
+                        self.config.run_id,
+                        task.id,
+                        review.id,
+                        &self.config.agent_id,
+                        approved,
+                        note,
+                    )
+                    .await
+                    .map(|()| json!({"review_id": review.id}))
+                    .map_err(|error| error.to_string())
+            }
             "forseti_delegate" => {
                 let parent = required_task(&value, "parent_task_id")?;
                 self.owned_task(parent)?;
@@ -284,14 +317,37 @@ impl BrokerMcp {
                 }
             }
         }
+        let run_reviews = self
+            .store
+            .list_run_reviews(self.config.run_id)
+            .map_err(|error| error.to_string())?;
+        let mut review_requests = Vec::new();
+        for review in &run_reviews {
+            if review.status != crate::review::ReviewStatus::Pending
+                || review.reviewer == crate::model::ReviewerKind::Human
+                || review.agent_review.is_some()
+                || review.reviewer_agent_id.as_deref() != Some(self.config.agent_id.as_str())
+            {
+                continue;
+            }
+            let Ok(task) = self.store.load_task(review.task_id) else {
+                continue;
+            };
+            review_requests.push(json!({
+                "review_id": review.id,
+                "task_id": review.task_id,
+                "origin_title": task.title,
+                "origin_instructions": task.instructions,
+                "kind": review.kind,
+                "version": review.version,
+                "artifact_text": review.artifact_text(),
+                "instructions": "Review the artifact. Call forseti_resolve_review with approved=true to approve or approved=false and a non-empty note to request changes.",
+            }));
+        }
         // Threads addressed to this agent on other agents' reviews arrive as
         // consultations; reassignment hands off anchor context and history.
         let mut consultations = Vec::new();
-        for review in self
-            .store
-            .list_run_reviews(self.config.run_id)
-            .map_err(|error| error.to_string())?
-        {
+        for review in &run_reviews {
             let Ok(task) = self.store.load_task(review.task_id) else {
                 continue;
             };
@@ -311,7 +367,7 @@ impl BrokerMcp {
                 }
             }
         }
-        let structured = json!({ "tasks": visible, "review_threads": consultations });
+        let structured = json!({ "tasks": visible, "review_threads": consultations, "review_requests": review_requests });
         let mut result = CallToolResult::structured(structured);
         result.content.extend(images);
         Ok(result)
@@ -538,6 +594,11 @@ fn control_tools() -> Vec<Tool> {
             json!({"type":"object","properties":{"review_id":{"type":"string","format":"uuid"},"thread_id":{"type":"string","format":"uuid"},"body":{"type":"string"}},"required":["review_id","thread_id","body"],"additionalProperties":false}),
         ),
         (
+            "forseti_resolve_review",
+            "Approve or request changes on an assigned agent review.",
+            json!({"type":"object","properties":{"review_id":{"type":"string","format":"uuid"},"approved":{"type":"boolean"},"note":{"type":"string"}},"required":["review_id","approved"],"additionalProperties":false}),
+        ),
+        (
             "forseti_delegate",
             "Create a child group of external agents.",
             json!({"type":"object","properties":{"parent_task_id":{"type":"string","format":"uuid"},"title":{"type":"string"},"instructions":{"type":"string"},"agent_ids":{"type":"array","items":{"type":"string"}},"flow":{"type":"string","enum":["sequential","parallel"]},"start":{},"reviews":{}},"required":["parent_task_id","title","instructions","agent_ids","flow"],"additionalProperties":false}),
@@ -604,6 +665,9 @@ fn review_json(review: &ReviewRecord) -> Json {
         "comments": review.comments,
         "threads": review.threads.iter().map(thread_json).collect::<Vec<_>>(),
         "overall_note": review.overall_note,
+        "reviewer": review.reviewer,
+        "reviewer_agent_id": review.reviewer_agent_id.clone(),
+        "agent_review": review.agent_review.clone(),
     })
 }
 
@@ -694,9 +758,22 @@ fn parse_reviews(value: Option<&Json>) -> Result<ReviewRequirements, String> {
         Some("required") => Ok(ReviewMode::Required),
         _ => Err(format!("reviews.{key} must be off or required")),
     };
+    let reviewer = match value.get("reviewer").and_then(Json::as_str) {
+        None | Some("human") => ReviewerKind::Human,
+        Some("agent") => ReviewerKind::Agent,
+        Some("agent_then_human") => ReviewerKind::AgentThenHuman,
+        _ => return Err("reviews.reviewer must be agent, human, or agent_then_human".into()),
+    };
+    let reviewer_agent_id = match value.get("reviewer_agent_id") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(id)) => Some(id.clone()),
+        _ => return Err("reviews.reviewer_agent_id must be a string".into()),
+    };
     Ok(ReviewRequirements {
         plan: mode("plan")?,
         diff: mode("diff")?,
+        reviewer,
+        reviewer_agent_id,
     })
 }
 

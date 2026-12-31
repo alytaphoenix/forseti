@@ -5,15 +5,15 @@ use iced::{
 
 use crate::{
     app::{
-        AgentField, DecisionOptionField, FilePredicateKind, Forseti, GateParameterField,
-        HttpHeaderField, Message, ModelTargetField, ModelTargetMode, PathField, PredicateKind,
-        ScopeLimit, StageField, ToolField,
+        AgentField, ContractSectionKind, DecisionOptionField, FilePredicateKind, Forseti,
+        GateParameterField, HttpHeaderField, Message, ModelTargetField, ModelTargetMode, PathField,
+        PredicateKind, ScopeLimit, StageField, ToolField,
     },
     model::{
-        AgentDefinition, DecisionMode, DecisionProvider, EndTarget, FilePredicate, GithubPrAction,
+        AgentDefinition, DecisionMode, DecisionProvider, EndTarget, FilePredicate, GitAction, GithubPrAction,
         HttpMethod, JiraAction, LogicOperation, MAX_DECISION_OPTIONS, ModelTargetTier,
-        ModelTargetTransport, NodeId, NodeKind, Predicate, SectionId, SectionStatus, StartInput,
-        StartInputKind, StartSource,
+        ModelTargetTransport, NodeId, NodeKind, Predicate, ReviewMode, ReviewRequirements, ReviewerKind,
+        SectionId, SectionStatus, StartInput, StartInputKind, StartSource,
     },
     run::NodeStatus,
     ui::style,
@@ -344,37 +344,11 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                     configuration =
                         configuration.push(crate::ui::field_error(app.field_error(id, "schedule")));
                 }
-                configuration = configuration.push(
-                    row![
-                        style::field_label("Reviews"),
-                        choice_pill(
-                            "Plan",
-                            agent.reviews.plan == crate::model::ReviewMode::Required,
-                            (!active).then_some(Message::SetAgentPlanReview(
-                                id,
-                                if agent.reviews.plan == crate::model::ReviewMode::Required {
-                                    crate::model::ReviewMode::Off
-                                } else {
-                                    crate::model::ReviewMode::Required
-                                }
-                            )),
-                        ),
-                        choice_pill(
-                            "Diff",
-                            agent.reviews.diff == crate::model::ReviewMode::Required,
-                            (!active).then_some(Message::SetAgentDiffReview(
-                                id,
-                                if agent.reviews.diff == crate::model::ReviewMode::Required {
-                                    crate::model::ReviewMode::Off
-                                } else {
-                                    crate::model::ReviewMode::Required
-                                }
-                            )),
-                        ),
-                    ]
-                    .spacing(style::SPACE_SM)
-                    .align_y(Alignment::Center),
-                );
+                if let Some(reviews) = app.active_tab().workflow.contract_reviews(id) {
+                    configuration = configuration.push(review_policy(id, &reviews, active, true, false));
+                } else {
+                    configuration = configuration.push(review_policy(id, &agent.reviews, active, false, false));
+                }
             }
             if agent.mode == crate::model::AgentMode::Embedded {
                 configuration = configuration.push(
@@ -617,37 +591,11 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 configuration =
                     configuration.push(crate::ui::field_error(app.field_error(id, "schedule")));
             }
-            configuration = configuration.push(
-                row![
-                    style::field_label("Reviews"),
-                    choice_pill(
-                        "Plan",
-                        group.reviews.plan == crate::model::ReviewMode::Required,
-                        (!active).then_some(Message::SetGroupPlanReview(
-                            id,
-                            if group.reviews.plan == crate::model::ReviewMode::Required {
-                                crate::model::ReviewMode::Off
-                            } else {
-                                crate::model::ReviewMode::Required
-                            }
-                        )),
-                    ),
-                    choice_pill(
-                        "Diff",
-                        group.reviews.diff == crate::model::ReviewMode::Required,
-                        (!active).then_some(Message::SetGroupDiffReview(
-                            id,
-                            if group.reviews.diff == crate::model::ReviewMode::Required {
-                                crate::model::ReviewMode::Off
-                            } else {
-                                crate::model::ReviewMode::Required
-                            }
-                        )),
-                    ),
-                ]
-                .spacing(style::SPACE_SM)
-                .align_y(Alignment::Center),
-            );
+            if let Some(reviews) = app.active_tab().workflow.contract_reviews(id) {
+                configuration = configuration.push(review_policy(id, &reviews, active, true, false));
+            } else {
+                configuration = configuration.push(review_policy(id, &group.reviews, active, false, false));
+            }
             for (index, member) in group.members.iter().enumerate() {
                 configuration = configuration.push(
                     container(
@@ -706,6 +654,9 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 !active,
                 move |value| Message::SetToolField(id, ToolField::Description, value),
             ));
+            configuration = configuration.push(crate::ui::field_error(
+                app.field_error(id, "description"),
+            ));
             let schema = app.draft_ref(id, "schema").unwrap_or("");
             configuration = configuration.push(code_row(
                 "JSON parameter schema",
@@ -720,6 +671,9 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 &tool.program,
                 !active,
                 move |value| Message::SetToolField(id, ToolField::Program, value),
+            ));
+            configuration = configuration.push(crate::ui::field_error(
+                app.field_error(id, "program"),
             ));
 
             configuration = configuration.push(style::section_title("fixed arguments"));
@@ -780,6 +734,9 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 .align_y(Alignment::Center),
             );
 
+            configuration = configuration.push(crate::ui::field_error(
+                app.field_error(id, "working_dir"),
+            ));
             let timeout = app.draft_ref(id, "timeout").unwrap_or("");
             configuration = configuration.push(input_row(
                 "Timeout seconds",
@@ -1373,6 +1330,73 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 move |value| Message::SetStageField(id, StageField::EnvName, value),
             ));
         }
+        NodeKind::Git(git) => {
+            let mut actions = row![style::field_label("Action")]
+                .spacing(style::SPACE_SM)
+                .align_y(Alignment::Center);
+            for action in [GitAction::Commit, GitAction::Push] {
+                actions = actions.push(choice_pill(
+                    action.label(),
+                    git.action == action,
+                    (!active).then_some(Message::SetGitAction(id, action)),
+                ));
+            }
+            configuration = configuration.push(actions);
+            configuration = configuration.push(input_row(
+                "git executable",
+                &git.git_path,
+                !active,
+                move |value| Message::SetStageField(id, StageField::GitPath, value),
+            ));
+            configuration = configuration.push(crate::ui::field_error(app.field_error(id, "git_path")));
+            if git.action == GitAction::Commit {
+                configuration = configuration.push(code_row(
+                    "Commit message",
+                    &git.message,
+                    !active,
+                    move |value| Message::SetStageField(id, StageField::GitMessage, value),
+                ));
+                configuration = configuration.push(crate::ui::field_error(
+                    app.field_error(id, "git_message"),
+                ));
+            } else {
+                configuration = configuration.push(input_row(
+                    "Remote",
+                    &git.remote,
+                    !active,
+                    move |value| Message::SetStageField(id, StageField::GitRemote, value),
+                ));
+                configuration = configuration.push(crate::ui::field_error(
+                    app.field_error(id, "git_remote"),
+                ));
+                configuration = configuration.push(input_row(
+                    "Branch",
+                    &git.branch,
+                    !active,
+                    move |value| Message::SetStageField(id, StageField::GitBranch, value),
+                ));
+                configuration = configuration.push(crate::ui::field_error(
+                    app.field_error(id, "git_branch"),
+                ));
+            }
+            let working_dir = git
+                .working_dir
+                .as_deref()
+                .and_then(|path| path.to_str())
+                .unwrap_or("");
+            configuration = configuration.push(path_row(
+                "Working directory",
+                working_dir,
+                id,
+                PathField::StageWorkingDirectory,
+                crate::app::BrowseKind::WorkingDirectory,
+                active,
+            ));
+            configuration = configuration.push(timeout_row(app, id, active));
+            configuration = configuration.push(hint(
+                "Git operations require an exact approved diff snapshot. Commit and Push recover from persisted operation state instead of blindly repeating an uncertain side effect.",
+            ));
+        }
         NodeKind::GithubPr(pull_request) => {
             let mut actions = row![style::field_label("Action")]
                 .spacing(style::SPACE_SM)
@@ -1410,6 +1434,12 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 ));
             }
             if pull_request.action == GithubPrAction::Create {
+                configuration = configuration.push(input_row(
+                    "git executable (PR head)",
+                    &pull_request.git_path,
+                    !active,
+                    move |value| Message::SetStageField(id, StageField::GitPath, value),
+                ));
                 configuration = configuration.push(input_row(
                     "Title",
                     &pull_request.title,
@@ -1612,6 +1642,131 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                     .size(style::TEXT_SECONDARY)
                     .color(style::TEXT_MUTED),
             );
+        }
+        NodeKind::Contract(contract) => {
+            configuration = configuration.push(hint(
+                "Contract content is appended to system instructions. Use an External or Orchestrator target for reviews; sections render in order.",
+            ));
+            for (index, section) in contract.sections.iter().enumerate() {
+                let mut section_card = column![row![
+                    text(format!("Section {}", index + 1))
+                        .size(style::TEXT_BODY)
+                        .color(style::TEXT),
+                    space().width(Length::Fill),
+                    button(text("Up").size(style::TEXT_OVERLINE))
+                        .padding(style::SPACE_XS)
+                        .style(style::ghost_button)
+                        .on_press_maybe(
+                            (!active && index > 0)
+                                .then_some(Message::MoveContractSectionUp(id, index))
+                        ),
+                    button(text("Down").size(style::TEXT_OVERLINE))
+                        .padding(style::SPACE_XS)
+                        .style(style::ghost_button)
+                        .on_press_maybe(
+                            (!active && index + 1 < contract.sections.len())
+                                .then_some(Message::MoveContractSectionDown(id, index))
+                        ),
+                    button(text("Remove").size(style::TEXT_OVERLINE))
+                        .padding(style::SPACE_XS)
+                        .style(style::danger_button)
+                        .on_press_maybe(
+                            (!active).then_some(Message::RemoveContractSection(id, index))
+                        ),
+                ]]
+                .spacing(style::SPACE_SM)
+                .width(Length::Fill);
+                section_card = section_card.push(
+                    row![
+                        style::field_label("Type"),
+                        choice_pill(
+                            "Static",
+                            matches!(section, crate::model::ContractSection::Static(_)),
+                            (!active).then_some(Message::SetContractSectionKind(
+                                id,
+                                index,
+                                ContractSectionKind::Static,
+                            )),
+                        ),
+                        choice_pill(
+                            "Skill",
+                            matches!(section, crate::model::ContractSection::Skill(_)),
+                            (!active).then_some(Message::SetContractSectionKind(
+                                id,
+                                index,
+                                ContractSectionKind::Skill,
+                            )),
+                        ),
+                        choice_pill(
+                            "Input",
+                            matches!(section, crate::model::ContractSection::Input),
+                            (!active).then_some(Message::SetContractSectionKind(
+                                id,
+                                index,
+                                ContractSectionKind::Input,
+                            )),
+                        ),
+                    ]
+                    .spacing(style::SPACE_SM)
+                    .align_y(Alignment::Center),
+                );
+                section_card = section_card.push(match section {
+                    crate::model::ContractSection::Static(text) => code_row(
+                        "Static text",
+                        text,
+                        !active,
+                        move |value| Message::SetContractSectionText(id, index, value),
+                    ),
+                    crate::model::ContractSection::Skill(path) => input_row(
+                        "Skill path",
+                        path.to_str().unwrap_or(""),
+                        !active,
+                        move |value| Message::SetContractSkill(id, index, value),
+                    ),
+                    crate::model::ContractSection::Input => {
+                        hint("Insert the received input at this position.")
+                    }
+                });
+                configuration = configuration.push(
+                    container(section_card)
+                        .padding(style::SPACE_SM)
+                        .width(Length::Fill)
+                        .style(style::card_style),
+                );
+            }
+            configuration = configuration.push(
+                row![
+                    button(text("Add static").size(style::TEXT_BODY))
+                        .padding(style::BUTTON_PADDING)
+                        .style(style::secondary_button)
+                        .on_press_maybe(
+                            (!active).then_some(Message::AddContractSection(
+                                id,
+                                crate::model::ContractSection::Static(String::new()),
+                            )),
+                        ),
+                    button(text("Add skill").size(style::TEXT_BODY))
+                        .padding(style::BUTTON_PADDING)
+                        .style(style::secondary_button)
+                        .on_press_maybe(
+                            (!active).then_some(Message::AddContractSection(
+                                id,
+                                crate::model::ContractSection::Skill(std::path::PathBuf::new()),
+                            )),
+                        ),
+                    button(text("Add input").size(style::TEXT_BODY))
+                        .padding(style::BUTTON_PADDING)
+                        .style(style::secondary_button)
+                        .on_press_maybe(
+                            (!active).then_some(Message::AddContractSection(
+                                id,
+                                crate::model::ContractSection::Input,
+                            )),
+                        ),
+                ]
+                .spacing(style::SPACE_SM),
+            );
+            configuration = configuration.push(review_policy(id, &contract.reviews, active, false, true));
         }
         NodeKind::WorkflowTool(definition) => {
             let tool_name = app.draft_ref(id, "name").unwrap_or(&definition.name);
@@ -1986,6 +2141,110 @@ fn section_view(app: &Forseti, id: SectionId) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+fn review_policy(
+    id: NodeId,
+    reviews: &ReviewRequirements,
+    active: bool,
+    managed: bool,
+    contract: bool,
+) -> Element<'static, Message> {
+    let enabled = !active && !managed;
+    let plan_mode = if reviews.plan == ReviewMode::Required {
+        ReviewMode::Off
+    } else {
+        ReviewMode::Required
+    };
+    let diff_mode = if reviews.diff == ReviewMode::Required {
+        ReviewMode::Off
+    } else {
+        ReviewMode::Required
+    };
+    let plan_message = if contract {
+        Message::SetContractPlanReview(id, plan_mode)
+    } else {
+        Message::SetPlanReview(id, plan_mode)
+    };
+    let diff_message = if contract {
+        Message::SetContractDiffReview(id, diff_mode)
+    } else {
+        Message::SetDiffReview(id, diff_mode)
+    };
+    let mut content = column![hint(if managed {
+        "Managed by Contract — configure reviews on the incoming Contract."
+    } else {
+        "Review requirements"
+    })]
+    .spacing(style::SPACE_SM)
+    .width(Length::Fill);
+    content = content.push(
+        row![
+            style::field_label("Plan before work"),
+            choice_pill(
+                if reviews.plan == ReviewMode::Required { "Required" } else { "Off" },
+                reviews.plan == ReviewMode::Required,
+                enabled.then_some(plan_message),
+            ),
+            style::field_label("Review before push"),
+            choice_pill(
+                if reviews.diff == ReviewMode::Required { "Required" } else { "Off" },
+                reviews.diff == ReviewMode::Required,
+                enabled.then_some(diff_message),
+            ),
+        ]
+        .spacing(style::SPACE_SM)
+        .align_y(Alignment::Center),
+    );
+    content = content.push(
+        row![
+            style::field_label("Reviewer"),
+            choice_pill(
+                "Human",
+                reviews.reviewer == ReviewerKind::Human,
+                enabled.then_some(if contract {
+                    Message::SetContractReviewer(id, ReviewerKind::Human)
+                } else {
+                    Message::SetReviewer(id, ReviewerKind::Human)
+                }),
+            ),
+            choice_pill(
+                "Agent",
+                reviews.reviewer == ReviewerKind::Agent,
+                enabled.then_some(if contract {
+                    Message::SetContractReviewer(id, ReviewerKind::Agent)
+                } else {
+                    Message::SetReviewer(id, ReviewerKind::Agent)
+                }),
+            ),
+            choice_pill(
+                "Agent → Human",
+                reviews.reviewer == ReviewerKind::AgentThenHuman,
+                enabled.then_some(if contract {
+                    Message::SetContractReviewer(id, ReviewerKind::AgentThenHuman)
+                } else {
+                    Message::SetReviewer(id, ReviewerKind::AgentThenHuman)
+                }),
+            ),
+        ]
+        .spacing(style::SPACE_SM)
+        .align_y(Alignment::Center),
+    );
+    if reviews.reviewer != ReviewerKind::Human {
+        content = content.push(input_row(
+            "Reviewer agent ID",
+            reviews.reviewer_agent_id.as_deref().unwrap_or(""),
+            enabled,
+            move |value| {
+                if contract {
+                    Message::SetContractReviewerAgent(id, value)
+                } else {
+                    Message::SetReviewerAgent(id, value)
+                }
+            },
+        ));
+    }
+    content.into()
 }
 
 fn choice_pill(

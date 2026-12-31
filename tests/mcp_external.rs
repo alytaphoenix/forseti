@@ -118,6 +118,90 @@ fn orchestrator_workflow() -> Workflow {
     workflow
 }
 
+fn contract_review_workflow(
+    reviewer: forseti::model::ReviewerKind,
+    plan: forseti::model::ReviewMode,
+    diff: forseti::model::ReviewMode,
+) -> Workflow {
+    let mut workflow = external_workflow();
+    let chat = workflow
+        .nodes
+        .values()
+        .find_map(|node| matches!(node.kind, NodeKind::Chat { .. }).then_some(node.id))
+        .unwrap();
+    let agent = workflow
+        .nodes
+        .values()
+        .find_map(|node| match &node.kind {
+            NodeKind::Agent(agent) if agent.agent_id == "researcher" => Some(node.id),
+            _ => None,
+        })
+        .unwrap();
+    workflow.edges.retain(|edge| {
+        !(edge.from == chat && edge.to == agent && edge.to_port == PortId::In)
+    });
+    let contract = workflow.add_node(
+        NodeKind::Contract(forseti::model::ContractDefinition {
+            sections: vec![
+                forseti::model::ContractSection::Input,
+                forseti::model::ContractSection::Static("Follow the contract.".into()),
+            ],
+            reviews: ReviewRequirements {
+                plan,
+                diff,
+                reviewer,
+                reviewer_agent_id: Some("reviewer".into()),
+            },
+        }),
+        Point { x: 100.0, y: -100.0 },
+        None,
+    );
+    workflow.connect(chat, PortId::Out, contract, PortId::In).unwrap();
+    workflow.connect(contract, PortId::Out, agent, PortId::In).unwrap();
+    workflow.add_node(
+        NodeKind::Agent(AgentDefinition {
+            agent_id: "reviewer".into(),
+            mode: AgentMode::External,
+            system_prompt: "review".into(),
+            ..AgentDefinition::default()
+        }),
+        Point { x: 200.0, y: -100.0 },
+        None,
+    );
+    workflow
+}
+
+async fn spawn_client(store: &Store, run_id: RunId, agent_id: &str) -> ForsetiClient {
+    ForsetiClient::spawn(mcp_env_command(store.path(), run_id, agent_id))
+        .await
+        .unwrap()
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn init_git(dir: &std::path::Path) {
+    git(dir, &["init"]);
+    git(dir, &["config", "user.email", "review@example.com"]);
+    git(dir, &["config", "user.name", "Review Test"]);
+    std::fs::write(dir.join(".gitignore"), "runtime.redb\n").unwrap();
+    std::fs::write(dir.join("file.txt"), "before\n").unwrap();
+    git(dir, &["add", ".gitignore", "file.txt"]);
+    git(dir, &["commit", "-m", "before"]);
+    std::fs::write(dir.join("file.txt"), "after\n").unwrap();
+}
+
 fn mcp_env_command(
     database: &std::path::Path,
     run_id: RunId,
@@ -149,6 +233,310 @@ async fn start_runtime(
     );
     let _ = runtime.pump(record.id).await.unwrap();
     (store, record.id, runtime)
+}
+
+#[tokio::test]
+async fn contract_review_agent_plan_review_chain_unfreezes_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let workflow = contract_review_workflow(
+        forseti::model::ReviewerKind::Agent,
+        forseti::model::ReviewMode::Required,
+        forseti::model::ReviewMode::Off,
+    );
+    let (store, run_id, _runtime) = start_runtime(workflow, dir.path()).await;
+    let mut target = spawn_client(&store, run_id, "researcher").await;
+    let mut reviewer = spawn_client(&store, run_id, "reviewer").await;
+    let tasks = target.current_tasks().await.unwrap();
+    let task_id = tasks.structured_content.unwrap()["tasks"][0]["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let plan = target
+        .submit_plan(task_id, "line one\nline two")
+        .await
+        .unwrap();
+    assert_ne!(plan.is_error, Some(true), "{plan:?}");
+    let review_id = plan.structured_content.unwrap()["review_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let requests = reviewer.current_tasks().await.unwrap();
+    let requests = requests.structured_content.unwrap();
+    assert_eq!(requests["review_requests"].as_array().unwrap().len(), 1);
+    assert_eq!(requests["review_requests"][0]["artifact_text"], "line one\nline two");
+    assert_eq!(requests["review_requests"][0]["version"], 1);
+
+    let denied = target
+        .call_tool(
+            "forseti_resolve_review",
+            serde_json::json!({"review_id": review_id, "approved": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.is_error, Some(true), "{denied:?}");
+    let approved = reviewer
+        .call_tool(
+            "forseti_resolve_review",
+            serde_json::json!({"review_id": review_id, "approved": true}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(approved.is_error, Some(true), "{approved:?}");
+    assert_eq!(
+        store.load_task(forseti::model::TaskId(task_id)).unwrap().stage,
+        forseti::task::TaskStage::Active
+    );
+    let review = store
+        .load_review(forseti::review::ReviewId(review_id))
+        .unwrap();
+    assert_eq!(review.status, forseti::review::ReviewStatus::Approved);
+    assert!(review.agent_review.unwrap().approved);
+    let allowed = target
+        .call_tool(
+            "echo",
+            serde_json::json!({"task_id": task_id, "arguments": {"value": "after review"}}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(allowed.is_error, Some(true), "{allowed:?}");
+    let requests = reviewer.current_tasks().await.unwrap();
+    assert_eq!(
+        requests.structured_content.unwrap()["review_requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    target.close().await.unwrap();
+    reviewer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn contract_review_agent_then_human_diff_review_waits_for_human() {
+    let dir = tempfile::tempdir().unwrap();
+    init_git(dir.path());
+    let workflow = contract_review_workflow(
+        forseti::model::ReviewerKind::AgentThenHuman,
+        forseti::model::ReviewMode::Off,
+        forseti::model::ReviewMode::Required,
+    );
+    let (store, run_id, runtime) = start_runtime(workflow, dir.path()).await;
+    let mut target = spawn_client(&store, run_id, "researcher").await;
+    let mut reviewer = spawn_client(&store, run_id, "reviewer").await;
+    let tasks = target.current_tasks().await.unwrap();
+    let task_id = tasks.structured_content.unwrap()["tasks"][0]["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let diff = target.submit_diff(task_id).await.unwrap();
+    assert_ne!(diff.is_error, Some(true), "{diff:?}");
+    let review_id = diff.structured_content.unwrap()["review_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let approved = reviewer
+        .call_tool(
+            "forseti_resolve_review",
+            serde_json::json!({"review_id": review_id, "approved": true, "note": "looks good"}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(approved.is_error, Some(true), "{approved:?}");
+    let review = store
+        .load_review(forseti::review::ReviewId(review_id))
+        .unwrap();
+    assert_eq!(review.status, forseti::review::ReviewStatus::Pending);
+    assert!(review.agent_review.unwrap().approved);
+    assert_eq!(
+        store.load_task(forseti::model::TaskId(task_id)).unwrap().stage,
+        forseti::task::TaskStage::WaitingDiffReview
+    );
+    let duplicate = reviewer
+        .call_tool(
+            "forseti_resolve_review",
+            serde_json::json!({"review_id": review_id, "approved": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.is_error, Some(true), "{duplicate:?}");
+    runtime
+        .resolve_review(
+            run_id,
+            forseti::model::TaskId(task_id),
+            forseti::review::ReviewId(review_id),
+            true,
+            "",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .load_review(forseti::review::ReviewId(review_id))
+            .unwrap()
+            .status,
+        forseti::review::ReviewStatus::Approved
+    );
+    let completed = target.complete(task_id, "final result").await.unwrap();
+    assert_ne!(completed.is_error, Some(true), "{completed:?}");
+    assert_eq!(
+        store.load_task(forseti::model::TaskId(task_id)).unwrap().stage,
+        forseti::task::TaskStage::Succeeded
+    );
+    target.close().await.unwrap();
+    reviewer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn contract_review_agent_changes_requested_revises_and_unresolved_thread_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let workflow = contract_review_workflow(
+        forseti::model::ReviewerKind::Agent,
+        forseti::model::ReviewMode::Required,
+        forseti::model::ReviewMode::Off,
+    );
+    let (store, run_id, _runtime) = start_runtime(workflow, dir.path()).await;
+    let mut target = spawn_client(&store, run_id, "researcher").await;
+    let mut reviewer = spawn_client(&store, run_id, "reviewer").await;
+    let tasks = target.current_tasks().await.unwrap();
+    let task_id = tasks.structured_content.unwrap()["tasks"][0]["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let plan = target.submit_plan(task_id, "line one\nline two").await.unwrap();
+    let review_id = plan.structured_content.unwrap()["review_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let opened = forseti::review::open_thread(
+        &store,
+        forseti::review::ReviewId(review_id),
+        forseti::review::ReviewAnchor::PlanLine { line: 2 },
+        "why line two?",
+    )
+    .unwrap();
+    let blocked = reviewer
+        .call_tool(
+            "forseti_resolve_review",
+            serde_json::json!({"review_id": review_id, "approved": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.is_error, Some(true), "{blocked:?}");
+    forseti::review::resolve_thread(
+        &store,
+        forseti::review::ReviewId(review_id),
+        opened.threads[0].id,
+    )
+    .unwrap();
+    let changes = reviewer
+        .call_tool(
+            "forseti_resolve_review",
+            serde_json::json!({"review_id": review_id, "approved": false, "note": "revise"}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(changes.is_error, Some(true), "{changes:?}");
+    assert_eq!(
+        store.load_task(forseti::model::TaskId(task_id)).unwrap().stage,
+        forseti::task::TaskStage::Active
+    );
+    let second = target.submit_plan(task_id, "line one\nline two revised").await.unwrap();
+    let second_id = second.structured_content.unwrap()["review_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let second_record = store
+        .load_review(forseti::review::ReviewId(second_id))
+        .unwrap();
+    for thread in &second_record.threads {
+        if thread.status != forseti::review::ThreadStatus::Resolved {
+            forseti::review::resolve_thread(
+                &store,
+                forseti::review::ReviewId(second_id),
+                thread.id,
+            )
+            .unwrap();
+        }
+    }
+    let requests = reviewer.current_tasks().await.unwrap();
+    let requests = requests.structured_content.unwrap();
+    assert_eq!(requests["review_requests"].as_array().unwrap().len(), 1);
+    assert_eq!(requests["review_requests"][0]["review_id"], second_id.to_string());
+    assert_eq!(requests["review_requests"][0]["version"], 2);
+    let approved = reviewer
+        .call_tool(
+            "forseti_resolve_review",
+            serde_json::json!({"review_id": second_id, "approved": true}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(approved.is_error, Some(true), "{approved:?}");
+    assert_eq!(
+        store
+            .load_review(forseti::review::ReviewId(second_id))
+            .unwrap()
+            .status,
+        forseti::review::ReviewStatus::Approved
+    );
+    target.close().await.unwrap();
+    reviewer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn contract_review_human_review_ignores_retained_agent_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let workflow = contract_review_workflow(
+        forseti::model::ReviewerKind::Human,
+        forseti::model::ReviewMode::Required,
+        forseti::model::ReviewMode::Off,
+    );
+    let (store, run_id, _runtime) = start_runtime(workflow, dir.path()).await;
+    let mut target = spawn_client(&store, run_id, "researcher").await;
+    let mut reviewer = spawn_client(&store, run_id, "reviewer").await;
+    let tasks = target.current_tasks().await.unwrap();
+    let task_id = tasks.structured_content.unwrap()["tasks"][0]["task_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let plan = target.submit_plan(task_id, "line one").await.unwrap();
+    let review_id = plan.structured_content.unwrap()["review_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let requests = reviewer.current_tasks().await.unwrap();
+    assert_eq!(
+        requests.structured_content.unwrap()["review_requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    forseti::review::resolve(
+        &store,
+        forseti::model::TaskId(task_id),
+        forseti::review::ReviewId(review_id),
+        true,
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .load_review(forseti::review::ReviewId(review_id))
+            .unwrap()
+            .status,
+        forseti::review::ReviewStatus::Approved
+    );
+    target.close().await.unwrap();
+    reviewer.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -911,6 +1299,7 @@ async fn review_thread_reply_and_consultation_handoff() {
             reviews: ReviewRequirements {
                 plan: forseti::model::ReviewMode::Required,
                 diff: forseti::model::ReviewMode::Off,
+                ..forseti::model::ReviewRequirements::default()
             },
             ..AgentDefinition::default()
         }),

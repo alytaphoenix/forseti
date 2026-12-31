@@ -709,13 +709,13 @@ fn orchestrator_rows(app: &Forseti) -> Vec<RowSpec> {
         ));
         rows.push(RowSpec::toggle(
             "modal:orchestrator:plan-review",
-            "Require coordinator plan review",
+            "Plan before work",
             form.plan_review,
             Message::OrchestratorPlanReview(!form.plan_review),
         ));
         rows.push(RowSpec::toggle(
             "modal:orchestrator:diff-review",
-            "Require coordinator diff review",
+            "Review before push",
             form.diff_review,
             Message::OrchestratorDiffReview(!form.diff_review),
         ));

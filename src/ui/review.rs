@@ -8,6 +8,7 @@ use crate::{
     review::{
         DiffLineKind, DiffSide, ReviewAnchor, ReviewContent, ReviewKind, ReviewStatus, ThreadStatus,
     },
+    model::ReviewerKind,
     task::MessageAuthor,
     ui::style,
 };
@@ -110,6 +111,37 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     let submitting = tab.review_submission.is_some();
     let pending =
         selected.status == ReviewStatus::Pending && app.selected_is_owned() && !submitting;
+    let human_pending = selected.waiting_for_human() && app.selected_is_owned() && !submitting;
+    let reviewer_label = match selected.reviewer {
+        ReviewerKind::Human => "Human".to_owned(),
+        ReviewerKind::Agent => format!(
+            "Agent {}",
+            selected.reviewer_agent_id.as_deref().unwrap_or("(unassigned)")
+        ),
+        ReviewerKind::AgentThenHuman => format!(
+            "Agent {} → Human",
+            selected.reviewer_agent_id.as_deref().unwrap_or("(unassigned)")
+        ),
+    };
+    let mut reviewer_info = column![text(format!("Reviewer: {reviewer_label}"))
+        .size(style::TEXT_OVERLINE)
+        .color(style::TEXT_DIM)]
+    .spacing(style::SPACE_XS);
+    if let Some(agent_review) = &selected.agent_review {
+        reviewer_info = reviewer_info.push(
+            text(format!(
+                "Agent verdict: {} · {}",
+                if agent_review.approved {
+                    "approved"
+                } else {
+                    "changes requested"
+                },
+                agent_review.note
+            ))
+            .size(style::TEXT_OVERLINE)
+            .color(style::TEXT_MUTED),
+        );
+    }
 
     let mut header = row![]
         .spacing(style::SPACE_SM)
@@ -261,7 +293,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         let mut card = row![select]
             .spacing(style::SPACE_SM)
             .align_y(iced::Alignment::Center);
-        if pending && thread.status != ThreadStatus::Resolved {
+        if human_pending && thread.status != ThreadStatus::Resolved {
             card = card.push(
                 button(text("Resolve").size(style::TEXT_OVERLINE))
                     .padding([style::SPACE_XS, style::SPACE_SM])
@@ -315,7 +347,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
             } else {
                 reply_input.on_input(Message::ReplyDraft)
             };
-            let can_reply = pending
+            let can_reply = human_pending
                 && thread.status != ThreadStatus::Stale
                 && !tab.reply_draft.trim().is_empty();
             let reassign_input =
@@ -325,7 +357,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
             } else {
                 reassign_input.on_input(Message::ReassignDraft)
             };
-            let can_reassign = pending && !tab.reassign_draft.trim().is_empty();
+            let can_reassign = human_pending && !tab.reassign_draft.trim().is_empty();
             thread_detail = thread_detail
                 .push(
                     row![
@@ -359,7 +391,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
     }
 
     let can_comment =
-        pending && tab.review_anchor.is_some() && !tab.comment_draft.trim().is_empty();
+        human_pending && tab.review_anchor.is_some() && !tab.comment_draft.trim().is_empty();
     let comment_input = text_input("Select a line, then open a thread…", &tab.comment_draft)
         .padding(style::SPACE_SM)
         .width(Length::Fill);
@@ -398,7 +430,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
         decision_note_input.on_input(Message::DecisionNote)
     };
     let unresolved = selected.unresolved_threads().len();
-    let blocking_caption = if pending && unresolved > 0 {
+    let blocking_caption = if human_pending && unresolved > 0 {
         text(format!("{unresolved} unresolved thread(s) block approval"))
             .size(style::TEXT_OVERLINE)
             .color(style::WARNING)
@@ -414,13 +446,13 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
                 .padding(style::BUTTON_PADDING)
                 .style(style::primary_button)
                 .on_press_maybe(
-                    (pending && unresolved == 0)
+                    (human_pending && unresolved == 0)
                         .then_some(Message::ReviewDecision(selected.id, true)),
                 ),
             button(text("Request changes").size(style::TEXT_BODY))
                 .padding(style::BUTTON_PADDING)
                 .style(style::danger_button)
-                .on_press_maybe(pending.then_some(Message::ReviewDecision(selected.id, false))),
+                .on_press_maybe(human_pending.then_some(Message::ReviewDecision(selected.id, false))),
         ]
         .spacing(style::SPACE_SM),
     ]
@@ -428,6 +460,7 @@ pub fn view(app: &Forseti) -> Element<'_, Message> {
 
     let mut layout = column![
         header,
+        reviewer_info,
         text(match selected.kind {
             ReviewKind::Plan => "Numbered plan",
             ReviewKind::Diff => "Git diff with old/new anchors",
